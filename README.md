@@ -121,7 +121,9 @@ When this is switched on (menu bar icon → **Answer permission prompts on the T
 - **Allow:** touch and hold, so a stray touch can't approve anything.
 - If you don't answer on the Touch Bar within 20 seconds, Claude Code asks you as usual.
 
-It works through Claude Code's `PermissionRequest` hook (`hooks/claudebar-permission.sh`). The hook does nothing while the setting is off or the app isn't running. Depending on your Claude Code version, the normal prompt may only appear after the hook has finished waiting.
+Claude Code's own prompt still appears at the same time, so you can answer in either place. If you answer in Claude Code, the Touch Bar buttons go away.
+
+It works through Claude Code's `PermissionRequest` hook (`hooks/claudebar-permission.sh`), tested with Claude Code 2.1.331. The hook does nothing while the setting is off or the app isn't running.
 
 ### Look and sound
 
