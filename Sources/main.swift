@@ -59,7 +59,7 @@ final class StatusModel {
     private var activityStart = CACurrentMediaTime()
     private var activityMood: Mood?                  // the mood `activity` was picked for
     static let minActivityHold: Double = 2           // tools change fast: keep each animation this long
-    static let meditateAfter: Double = 180           // idle this long, then sit down and meditate
+    static let meditateAfter: Double = 60            // idle this long, then sit down and meditate
     var onMoodChange: ((Mood) -> Void)?
 
     func tick() {
