@@ -14,6 +14,8 @@ import Cocoa
 
 struct Approval: Equatable {
     let id: String, sid: String, tool: String, summary: String
+    /// Claude Code's suggested "always allow" rule (addRules entries only), as JSON.
+    var alwaysRules: String? = nil
 
     var toolTitle: String {
         guard tool.hasPrefix("mcp__") else { return tool.isEmpty ? "this" : tool }
@@ -55,7 +57,11 @@ extension PrivateTouchBar {
 
 struct BarLayout {
     var full = false
+    var stageUnits: CGFloat = 206     // the mascot's stage, in mascot units (about 220 pt on the full bar)
+    var stagePts: CGFloat = 80
     var textEnd: CGFloat = 0
+    var trail: CGRect?
+    var always: CGRect?
     var gauges: CGRect?
     var chips: [(rect: CGRect, id: String, mood: Mood, project: String)] = []
     var open: CGRect?, details: CGRect?, hide: CGRect?
@@ -72,6 +78,9 @@ extension MascotView {
         let h = bounds.height
         func box(_ x: CGFloat, _ width: CGFloat) -> CGRect { CGRect(x: x, y: 1, width: width, height: h - 2) }
         if l.full {
+            let s0 = h / 110
+            l.stagePts = 200
+            l.stageUnits = (l.stagePts - 24) / s0
             var right = w - 6
             let bw: CGFloat = 40
             l.hide = box(right - bw, bw); right -= bw + 4
@@ -79,6 +88,7 @@ extension MascotView {
             l.open = box(right - bw, bw); right -= bw + 16
             if asking {
                 l.allow = box(right - 132, 132); right -= 132 + 8
+                if model.approval?.alwaysRules != nil { l.always = box(right - 112, 112); right -= 112 + 8 }
                 l.deny = box(right - 84, 84); right -= 84 + 16
             } else {
                 let chipW: CGFloat = 104
@@ -87,8 +97,10 @@ extension MascotView {
                     right -= chipW + 6
                 }
                 if !l.chips.isEmpty { right -= 10 }
-                let gw = min(300, right - 380)            // keep room for the status text
+                let gw = min(230, right - (l.stagePts + 320 + 90))   // keep room for the status text
                 if gw > 120 { l.gauges = CGRect(x: right - gw, y: 0, width: gw, height: h); right -= gw + 16 }
+                let tw = min(208, right - (l.stagePts + 320))
+                if tw >= 60 { l.trail = CGRect(x: right - tw, y: 0, width: tw, height: h); right -= tw + 12 }
             }
             l.textEnd = right
         } else if asking {
@@ -102,32 +114,39 @@ extension MascotView {
     /// The parts that move every frame: the mascot's stage and the chips' mini mascots. The rest
     /// (text, gauges, buttons) only changes a few times a second, so frames redraw just these.
     func animatedRect() -> NSRect {
-        var r = NSRect(x: 0, y: 0, width: 112, height: bounds.height)
+        var r = NSRect(x: 0, y: 0, width: barLayout().stagePts + 32, height: bounds.height)
         for chip in barLayout().chips { r = r.union(NSRect(x: chip.rect.minX, y: 0, width: 36, height: bounds.height)) }
         return r
     }
 
     func drawBar(_ c: CGContext, dirty: NSRect) {
         let l = barLayout()
+        model.stageUnits = l.stageUnits
         var sc = model.scene()
+        sc.stageUnits = l.stageUnits
         if l.full || model.approval != nil { sc.others = [] }        // chips (or buttons) take their place
         Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: l.textEnd, height: bounds.height), scene: sc, compact: false)
-        guard dirty.maxX > 112 else { return }                        // a stage-only frame
+        guard dirty.maxX > l.stagePts + 32 else { return }             // a stage-only frame
 
         if let g = l.gauges, dirty.intersects(g) {
             let (d, lim) = model.detailInfo()
-            if d != nil {
+            if var d {
+                d.project = ""                                        // the chips and status already say it
+                var lim = lim ?? Limits()
+                if lim.contextLimit == nil { lim.contextLimit = d.estimatedContextLimit }   // gauge against the model's window
                 c.saveGState()
                 c.clip(to: g)
                 DetailsRenderer.draw(c, bounds: CGRect(x: g.minX - 54, y: g.minY, width: g.width + 54, height: g.height), details: d, limits: lim)
                 c.restoreGState()
             }
         }
+        if let tr = l.trail, dirty.intersects(tr) { drawTrail(c, tr, sc.trail) }
         for chip in l.chips where dirty.intersects(chip.rect) { drawChip(c, chip.rect, mood: chip.mood, project: chip.project, t: sc.t) }
         if let r = l.open { drawButton(c, r, symbol: "arrow.up.forward.app") }
         if let r = l.details { drawButton(c, r, symbol: showingDetails ? "info.circle.fill" : "info.circle") }
         if let r = l.hide { drawButton(c, r, symbol: "chevron.right.2") }
         if let r = l.deny { drawButton(c, r, title: "Deny") }
+        if let r = l.always { drawButton(c, r, title: "Hold: Always") }
         if let r = l.allow {
             let flash = CACurrentMediaTime() < allowFlashUntil
             drawButton(c, r, title: flash ? "Hold to allow…" : "Hold to Allow",
@@ -140,7 +159,7 @@ extension MascotView {
         let l = barLayout()
         func hit(_ r: CGRect?) -> Bool { r.map { x >= $0.minX && x <= $0.maxX } ?? false }
         if hit(l.deny) { model.answer(allow: false); return true }
-        if hit(l.allow) { allowFlashUntil = CACurrentMediaTime() + 1.5; return true }
+        if hit(l.allow) || hit(l.always) { allowFlashUntil = CACurrentMediaTime() + 1.5; return true }
         if let chip = l.chips.first(where: { hit($0.rect) }) { model.activate(sid: chip.id); return true }
         if hit(l.open) { model.activateFocusApp(); return true }
         if hit(l.details) || hit(l.gauges) { toggleDetails(); return true }
@@ -150,9 +169,64 @@ extension MascotView {
 
     /// Touch and hold. Only Allow uses it; elsewhere it shows the session details as before.
     func handleHold(x: CGFloat) -> Bool {
-        guard let a = barLayout().allow, x >= a.minX, x <= a.maxX else { return false }
+        let l = barLayout()
+        if let a = l.always, x >= a.minX, x <= a.maxX { model.answerAlways(); return true }
+        guard let a = l.allow, x >= a.minX, x <= a.maxX else { return false }
         model.answer(allow: true)
         return true
+    }
+
+    /// A swipe that starts on the status text or the trail switches which session the bar follows.
+    func handleSwipe(startX: CGFloat, dir: Int) -> Bool {
+        let l = barLayout()
+        let end = l.trail?.maxX ?? l.textEnd
+        guard startX > l.stagePts, startX < end else { return false }
+        model.follow(dir)
+        return true
+    }
+
+    // MARK: Activity trail
+
+    /// 5x5 pixel icons for the trail, one per kind of tool.
+    private static let trailGlyphs: [Activity: ([String], UInt32)] = [
+        .read: (["##.##", "#.#.#", "#.#.#", "#.#.#", "##.##"], 0x6A9BCC),
+        .search: ([".##..", "#..#.", "#..#.", ".###.", "...##"], 0xC9B8A6),
+        .edit: (["...##", "..###", ".###.", "###..", "##..."], 0xF2C14E),
+        .bash: (["#....", ".#...", "..#..", ".#...", "#.###"], 0x8BD17C),
+        .web: ([".###.", "#.#.#", "#####", "#.#.#", ".###."], 0x6FB7E8),
+        .agent: ([".###.", "#####", "#.#.#", "#####", "#.#.#"], 0xD97757),
+        .skill: (["..#..", ".###.", "#####", ".###.", "..#.."], 0x8E6BD8),
+        .mcp: ([".#.#.", ".#.#.", "#####", ".###.", "..#.."], 0xA7AFB8),
+        .computer: (["#....", "##...", "###..", "####.", "##..."], 0xF4F1EA),
+        .mail: (["#####", "##.##", "#.#.#", "#...#", "#####"], 0xF4F1EA),
+        .paint: (["...##", "..##.", ".##..", "##...", "#...."], 0xE86FA8),
+        .chart: (["....#", "...##", ".#.##", "##.##", "#####"], 0x8BD17C),
+        .plan: (["....#", "...#.", "#.#..", ".#...", "....."], 0x8BD17C),
+        .build: (["####.", "####.", ".#...", ".#...", ".#..."], 0xA7AFB8),
+        .think: ([".....", ".###.", ".###.", ".###.", "....."], 0x9A938A),
+    ]
+
+    private func drawTrail(_ c: CGContext, _ r: CGRect, _ items: [(Activity, Bool)]) {
+        let slot: CGFloat = 13, px: CGFloat = 1.8
+        let shown = items.suffix(Int(r.width / slot))
+        var x = r.maxX - slot * CGFloat(shown.count)
+        for (i, (kind, failed)) in shown.enumerated() {
+            let (rows, hex) = Self.trailGlyphs[kind] ?? Self.trailGlyphs[.think]!
+            let newest = i == shown.count - 1
+            let alpha: CGFloat = newest ? 1 : 0.35 + 0.65 * CGFloat(i) / CGFloat(max(1, shown.count - 1))
+            let col = failed ? NSColor(srgbRed: 0.88, green: 0.35, blue: 0.28, alpha: alpha)
+                             : NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
+                                       blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+            c.setFillColor(col.cgColor)
+            let oy = r.midY - 2.5 * px - 2
+            for (ry, row) in rows.enumerated() {
+                for (rx, ch) in row.enumerated() where ch == "#" {
+                    c.fill(CGRect(x: x + 2 + CGFloat(rx) * px, y: oy + CGFloat(ry) * px, width: px, height: px))
+                }
+            }
+            if failed { c.fill(CGRect(x: x + 2, y: oy + 5 * px + 2, width: 5 * px, height: 1.5)) }
+            x += slot
+        }
     }
 
     // MARK: Pieces
@@ -234,34 +308,6 @@ extension AppDelegate {
         let w = fullBar ? (PrivateTouchBar.screenWidth() ?? 1004) - 16 : MascotView.fullWidth
         fullView.barWidth = w
         widthConstraint.constant = w
-    }
-
-    func setupBarMenu(_ menu: NSMenu) {
-        let idx = menu.indexOfItem(withTitle: "Look and sound") + 1
-        let full = NSMenuItem(title: "Use the whole Touch Bar", action: #selector(toggleFullBar(_:)), keyEquivalent: "")
-        full.target = self; full.state = fullBar ? .on : .off
-        full.isEnabled = PrivateTouchBar.canPresentFullWidth
-        let ask = NSMenuItem(title: "Answer permission prompts on the Touch Bar", action: #selector(toggleApprovals(_:)), keyEquivalent: "")
-        ask.target = self; ask.state = approvalsOn ? .on : .off
-        let reset = NSMenuItem(title: "Reset Touch Bar", action: #selector(resetTouchBar), keyEquivalent: "")
-        reset.target = self
-        for (i, item) in [NSMenuItem.separator(), full, ask, reset].enumerated() { menu.insertItem(item, at: idx + i) }
-    }
-
-    @objc func toggleFullBar(_ sender: NSMenuItem) {
-        fullBar.toggle()
-        sender.state = fullBar ? .on : .off
-        applyBarWidth()
-        PrivateTouchBar.minimize(bar)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.showBar() }
-    }
-
-    @objc func toggleApprovals(_ sender: NSMenuItem) {
-        approvalsOn.toggle()
-        sender.state = approvalsOn ? .on : .off
-        if !approvalsOn {   // the hook stops waiting for the Touch Bar straight away
-            try? FileManager.default.removeItem(at: StatusModel.approvalsDir.appendingPathComponent("enabled"))
-        }
     }
 
     /// macOS 26 sometimes leaves the Touch Bar blank or stuck. Restarting the Control Strip

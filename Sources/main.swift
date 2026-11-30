@@ -89,6 +89,12 @@ final class StatusModel {
     /// A permission prompt waiting for an answer on the Touch Bar (see hooks/claudebar-permission.sh).
     private(set) var approval: Approval?
     var approvalsOn = false
+    /// The latest transcript details for the session the bar is about.
+    private(set) var focusDetails: SessionDetails?
+    private var seenCompactions: [String: Int] = [:]
+    /// Swipe the status text to follow one session; nil follows whichever needs attention.
+    private(set) var pinnedSid: String?
+    var stageUnits: CGFloat = 206          // the mascot's stage width (wider on the full bar)
 
     func tick() {
         let now = CACurrentMediaTime()
@@ -155,7 +161,13 @@ final class StatusModel {
                   Date().timeIntervalSince(d) < Double(Self.approvalWait) + 2,
                   let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
             let l = text.components(separatedBy: "\n")
-            let a = Approval(id: id, sid: l[0], tool: l.count > 1 ? l[1] : "", summary: l.count > 2 ? l[2] : "")
+            let sugg = (try? Data(contentsOf: dir.appendingPathComponent("suggest-\(id)"))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
+            // Only "allow" rules and "allow this folder" pass through; never permission-mode changes.
+            let rules = sugg.filter {
+                ($0["type"] as? String == "addRules" && $0["behavior"] as? String == "allow") || $0["type"] as? String == "addDirectories"
+            }
+            let rulesJSON = rules.isEmpty ? nil : (try? JSONSerialization.data(withJSONObject: rules)).flatMap { String(data: $0, encoding: .utf8) }
+            let a = Approval(id: id, sid: l[0], tool: l.count > 1 ? l[1] : "", summary: l.count > 2 ? l[2] : "", alwaysRules: rulesJSON)
             if best == nil || d > best!.0 { best = (d, a) }
         }
         approval = best?.1
@@ -163,6 +175,14 @@ final class StatusModel {
     }
 
     /// Answers the prompt on screen; the waiting hook picks it up within a fifth of a second.
+    /// Allow, and add Claude Code's suggested allow rule so it doesn't ask again for this.
+    func answerAlways() {
+        guard let a = approval, let rules = a.alwaysRules else { return }
+        try? "always\n\(rules)".write(to: Self.approvalsDir.appendingPathComponent("answer-\(a.id)"), atomically: true, encoding: .utf8)
+        answered.insert(a.id)
+        approval = nil
+    }
+
     func answer(allow: Bool) {
         guard let a = approval else { return }
         try? (allow ? "allow" : "deny").write(to: Self.approvalsDir.appendingPathComponent("answer-\(a.id)"), atomically: true, encoding: .utf8)
@@ -190,6 +210,19 @@ final class StatusModel {
         return "Session"
     }
 
+    /// Swipe the status text: follow the next (or previous) session, wrapping back to "any".
+    func follow(_ dir: Int) {
+        let wall = Date().timeIntervalSince1970
+        let ids = sessions.filter { wall - $0.updated < 1800 || $0.state == "waiting" || $0.state == "working" }
+            .sorted { $0.id < $1.id }.map { $0.id }
+        guard !ids.isEmpty else { pinnedSid = nil; return }
+        let options: [String?] = [nil] + ids.map { Optional($0) }
+        let i = options.firstIndex(where: { $0 == pinnedSid }) ?? 0
+        pinnedSid = options[(i + dir + options.count) % options.count]
+        lastPoll = 0
+        tick()
+    }
+
     /// Swipe along the bar: the mascot runs that way and back.
     func swipe(_ dir: CGFloat) { gestureDir = dir; setGesture(.run) }
 
@@ -200,7 +233,7 @@ final class StatusModel {
         let (d, l) = detailInfo()
         if let d, !d.model.isEmpty { personality = Personality.from(model: d.model) }
         if let d, d.contextTokens > 0 {
-            let limit = l?.contextLimit ?? (d.model.contains("[1m]") ? 1_000_000 : 200_000)
+            let limit = l?.contextLimit ?? d.estimatedContextLimit
             contextShare = Double(d.contextTokens) / Double(limit)
         } else {
             contextShare = 0
@@ -213,8 +246,11 @@ final class StatusModel {
             }
             seenResults[sid] = d.resultCount
             lastSkill = d.lastSkill
+            if let seen = seenCompactions[sid], d.compactions > seen { reaction = .compact; reactionStart = now }
+            seenCompactions[sid] = d.compactions
         }
         if now - reactionStart > 2.5 { reaction = .none }
+        focusDetails = d
         let w = working.max(by: { $0.updated < $1.updated })
         if let w, mood == .working {
             workFor = wall - w.workStart
@@ -343,6 +379,16 @@ final class StatusModel {
     }
 
     private func computeMood() -> Mood {
+        if let pid = pinnedSid {
+            guard let s = sessions.first(where: { $0.id == pid }) else { pinnedSid = nil; return computeMood() }
+            let wall = Date().timeIntervalSince1970
+            switch s.state {
+            case "waiting": return .waiting
+            case "working": return wall - s.updated < Self.staleWorking ? .working : .idle
+            case "done": return wall - s.since < Self.doneHold ? .done : .idle
+            default: return .idle
+            }
+        }
         if !waiting.isEmpty { return .waiting }
         if !working.isEmpty { return .working }
         if !done.isEmpty { return .done }
@@ -356,6 +402,7 @@ final class StatusModel {
 
     /// The session the bar is currently about: the one driving the mood, else the most recent.
     var focusSession: Session? {
+        if let pid = pinnedSid, let s = sessions.first(where: { $0.id == pid }) { return s }
         let group: [Session]
         switch mood {
         case .waiting: group = waiting
@@ -449,6 +496,15 @@ final class StatusModel {
         sc.gestureAge = now - gestureStart
         sc.gestureDir = gestureDir
         sc.others = others
+        sc.stageUnits = stageUnits
+        sc.hour = Calendar.current.component(.hour, from: Date())
+        if let d = focusDetails {
+            sc.planDone = d.planDone; sc.planTotal = d.planTotal
+            sc.agents = d.runningAgents
+            sc.failStreak = d.failStreak; sc.testStreak = d.testStreak
+            sc.trail = d.trail.compactMap { item in Self.activity(for: item.tool).map { ($0, item.failed) } }
+        }
+        if look.byProject, let p = focusSession.map({ Self.projectName(sid: $0.id) }) { sc.look.color = Self.color(forProject: p) }
         if let f = blendFrom, now - blendStart < Self.blendTime {
             sc.blendFrom = f
             sc.blendK = (now - blendStart) / Self.blendTime
@@ -456,6 +512,7 @@ final class StatusModel {
         if let p = preview { p.tweak?(&sc, now - p.start) }
         if sc.activity == .meditate { sc.subtitle = sc.night ? "Sleeping · waiting for your prompt" : "Meditating · waiting for your prompt" }
         if sc.mood == .waiting && sc.t >= 60 { sc.title = "Still need you" }
+        if let pid = pinnedSid { sc.subtitle = "Following \(Self.projectName(sid: pid)) · " + sc.subtitle }
         if let a = approval {
             sc.title = "Allow \(a.toolTitle)?"
             sc.subtitle = a.summary.isEmpty ? "Claude is asking for permission" : a.summary
@@ -481,8 +538,13 @@ final class StatusModel {
             let w = working.sorted { $0.updated > $1.updated }
             var sub: String
             if let s = w.first, !isPreview {
-                let what = s.tool == "Skill" && !lastSkill.isEmpty ? "Skill: \(lastSkill)" : Self.label(for: s.tool)
-                sub = "\(what) · \(Self.duration(now - s.workStart))"
+                var what = s.tool == "Skill" && !lastSkill.isEmpty ? "Skill: \(lastSkill)" : Self.label(for: s.tool)
+                if let d = focusDetails, d.lastToolName == s.tool, !d.lastToolDetail.isEmpty {
+                    what = Self.describe(tool: s.tool, detail: d.lastToolDetail) ?? what
+                }
+                sub = what
+                if let d = focusDetails, d.planTotal > 1 { sub += " · step \(min(d.planDone + 1, d.planTotal))/\(d.planTotal)" }
+                sub += " · \(Self.duration(now - s.workStart))"
                 if w.count > 1 { sub += " · \(w.count) sessions" }
             } else {
                 sub = "\(Self.previewLabel(activity)) · \(Self.duration(t))"
@@ -495,9 +557,42 @@ final class StatusModel {
             var sub = "All finished"
             if let s = done.max(by: { $0.since < $1.since }), !isPreview, s.workStart > 0, s.since > s.workStart {
                 sub = "Finished in \(Self.duration(s.since - s.workStart))"
+                if let d = focusDetails {                      // what got done, then how long it took
+                    var parts: [String] = []
+                    if d.filesEdited > 0 { parts.append("edited \(d.filesEdited) file\(d.filesEdited == 1 ? "" : "s")") }
+                    if d.commandsRun > 0 { parts.append("ran \(d.commandsRun) command\(d.commandsRun == 1 ? "" : "s")") }
+                    if parts.isEmpty && d.filesRead > 0 { parts.append("read \(d.filesRead) file\(d.filesRead == 1 ? "" : "s")") }
+                    if !parts.isEmpty {
+                        let text = parts.joined(separator: " · ")
+                        sub = text.prefix(1).uppercased() + text.dropFirst() + " · \(Self.duration(s.since - s.workStart))"
+                    }
+                }
             }
             return Scene(mood: .done, t: t, title: "Done!", subtitle: sub)
         }
+    }
+
+    /// "Editing FullBar.swift", "Running `npm test`"... from the tool call's own details.
+    static func describe(tool: String, detail: String) -> String? {
+        switch tool {
+        case "Edit", "MultiEdit", "NotebookEdit": return "Editing \(detail)"
+        case "Write": return "Writing \(detail)"
+        case "Read": return "Reading \(detail)"
+        case "Bash": return "Running `\(detail.count > 20 ? detail.prefix(19) + "…" : Substring(detail))`"
+        case "Grep", "Glob": return "Searching for “\(detail.prefix(18))”"
+        case "WebFetch": return "Reading \(detail)"
+        case "WebSearch": return "Searching “\(detail.prefix(20))”"
+        case "Task", "Agent": return "Subagent: \(detail.prefix(22))"
+        case "Skill": return "Skill: \(detail)"
+        default: return nil
+        }
+    }
+
+    /// A stable colour for each project (Look and sound → Colour by project).
+    static func color(forProject p: String) -> BodyColor {
+        let h = p.unicodeScalars.reduce(UInt32(5381)) { ($0 &* 33) &+ $1.value }
+        let all = BodyColor.allCases
+        return all[Int(h % UInt32(all.count))]
     }
 
     static func previewLabel(_ a: Activity) -> String {
@@ -607,7 +702,9 @@ final class MascotView: NSView {
     @objc private func panned(_ g: NSPanGestureRecognizer) {
         guard g.state == .ended else { return }
         let dx = g.translation(in: self).x
-        if abs(dx) > 12 { onSwipe?(dx > 0 ? 1 : -1) }
+        guard abs(dx) > 12 else { return }
+        if !compact && !showingDetails && handleSwipe(startX: g.location(in: self).x - dx, dir: dx > 0 ? 1 : -1) { return }
+        onSwipe?(dx > 0 ? 1 : -1)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -656,6 +753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     var statusItem: NSStatusItem!
     var timer: Timer?
     var widthConstraint: NSLayoutConstraint!
+    lazy var settingsWindow = SettingsWindow(app: self)
     var trayItem: NSCustomTouchBarItem!
     private var lastDraw = 0.0
     private var lastFullDraw = 0.0
@@ -727,7 +825,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         fullView.onPoke = { [weak self] in self?.model.poke() }
         fullView.onSwipe = { [weak self] d in self?.model.swipe(d) }
         model.look = Look(color: BodyColor(rawValue: UserDefaults.standard.string(forKey: "bodyColor") ?? "") ?? .clay,
-                          outfit: Outfit(rawValue: UserDefaults.standard.string(forKey: "outfit") ?? "") ?? .auto)
+                          outfit: Outfit(rawValue: UserDefaults.standard.string(forKey: "outfit") ?? "") ?? .auto,
+                          byProject: UserDefaults.standard.bool(forKey: "colorByProject"))
         Renderer.crisp = UserDefaults.standard.object(forKey: "crisp") as? Bool ?? true
 
         bar = NSTouchBar()
@@ -825,14 +924,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         }
         let p = menu.addItem(withTitle: "Preview animation", action: nil, keyEquivalent: "")
         menu.setSubmenu(previewMenu, for: p)
-        setupLookMenu(menu)
-        setupBarMenu(menu)
+        setupSettingsMenu(menu)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Touchbar Claude", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        keepItem.state = keepShowing ? .on : .off      // may have changed in Settings
+        menu.item(withTitle: "Pop up when status changes")?.state = autoShow ? .on : .off
         let s = model.scene()
         statusLine.title = "\(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
     }
@@ -924,69 +1024,9 @@ extension AppDelegate {
         }),
     ]
 
-    func setupLookMenu(_ menu: NSMenu) {
-        let look = NSMenu()
-        let colors = NSMenu()
-        for c in BodyColor.allCases {
-            let it = colors.addItem(withTitle: c.title, action: #selector(pickColor(_:)), keyEquivalent: "")
-            it.target = self; it.representedObject = c.rawValue
-            it.state = model.look.color == c ? .on : .off
-        }
-        look.setSubmenu(colors, for: look.addItem(withTitle: "Colour", action: nil, keyEquivalent: ""))
-        let outfits = NSMenu()
-        for o in Outfit.allCases {
-            let it = outfits.addItem(withTitle: o.title, action: #selector(pickOutfit(_:)), keyEquivalent: "")
-            it.target = self; it.representedObject = o.rawValue
-            it.state = model.look.outfit == o ? .on : .off
-        }
-        look.setSubmenu(outfits, for: look.addItem(withTitle: "Outfit", action: nil, keyEquivalent: ""))
-        look.addItem(.separator())
-        let crisp = look.addItem(withTitle: "Crisp pixels", action: #selector(toggleCrisp(_:)), keyEquivalent: "")
-        crisp.target = self; crisp.state = Renderer.crisp ? .on : .off
-        let smooth = look.addItem(withTitle: "Smooth motion (60 fps)", action: #selector(toggleSmooth(_:)), keyEquivalent: "")
-        smooth.target = self; smooth.state = smoothMotion ? .on : .off
-        let sounds = look.addItem(withTitle: "Play sounds", action: #selector(toggleSounds(_:)), keyEquivalent: "")
-        sounds.target = self; sounds.state = soundsOn ? .on : .off
-        let idx = menu.indexOfItem(withTitle: "Preview animation") + 1
-        menu.insertItem(withTitle: "Look and sound", action: nil, keyEquivalent: "", at: idx)
-        menu.setSubmenu(look, for: menu.item(at: idx)!)
-    }
-
-    @objc func pickColor(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let c = BodyColor(rawValue: raw) else { return }
-        model.look.color = c
-        UserDefaults.standard.set(raw, forKey: "bodyColor")
-        sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
-        statusItem.button?.image = Self.menuIconFor(model.look)
-    }
-
-    @objc func pickOutfit(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let o = Outfit(rawValue: raw) else { return }
-        model.look.outfit = o
-        UserDefaults.standard.set(raw, forKey: "outfit")
-        sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
-    }
-
-    @objc func toggleCrisp(_ sender: NSMenuItem) {
-        Renderer.crisp.toggle()
-        UserDefaults.standard.set(Renderer.crisp, forKey: "crisp")
-        sender.state = Renderer.crisp ? .on : .off
-    }
-
     var smoothMotion: Bool {
         get { UserDefaults.standard.object(forKey: "smoothMotion") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "smoothMotion") }
-    }
-
-    @objc func toggleSmooth(_ sender: NSMenuItem) {
-        smoothMotion.toggle()
-        sender.state = smoothMotion ? .on : .off
-        startTimer()
-    }
-
-    @objc func toggleSounds(_ sender: NSMenuItem) {
-        soundsOn.toggle()
-        sender.state = soundsOn ? .on : .off
     }
 }
 

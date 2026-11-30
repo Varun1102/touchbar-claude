@@ -60,6 +60,8 @@ While Claude works, the animation follows the tool it's using:
 
 Each animation stays on for at least 2 seconds so quick tool changes don't flicker, and it blends smoothly into the next one.
 
+The status line says exactly what's being touched, like "Editing FullBar.swift · step 3/7 · 2m" or "Running `npm test`". When a task is done it sums up what happened: "Edited 3 files · ran 5 commands · 2m 14s".
+
 ### It has a personality for each model
 
 It reads the model from your session and dresses up to match:
@@ -73,8 +75,9 @@ It reads the model from your session and dresses up to match:
 
 ### It reacts to what happens
 
-- **A tool fails:** facepalm and a little rain cloud.
-- **Tests pass:** a fist pump and a green check mark.
+- **A tool fails:** facepalm and a little rain cloud. Two failures in a row make it rain harder, and from the third there's lightning.
+- **Tests pass:** a fist pump and a green check mark, plus a trophy after three passing runs in a row.
+- **Claude compacts the conversation:** it squashes its backpack flat.
 - **A command runs a long time:** taps its foot, with an hourglass.
 - **It needs you:** shrugs at first, waves for help after 20 seconds, then holds up a "!" sign after a minute.
 - **Done:** a quick task gets a wink and a thumbs-up, a normal one gets confetti and a flag, and a task over 10 minutes gets fireworks.
@@ -94,7 +97,8 @@ It reads the model from your session and dresses up to match:
 | Tap | Hops (and jumps back to your Claude session) |
 | Double tap | Does a flip |
 | Tap four times quickly | Gets dizzy, with stars circling its head |
-| Swipe left or right | Runs that way and back |
+| Swipe left or right on the mascot | Runs that way and back |
+| Swipe left or right on the status text | Follows the next session (the status line says "Following …"); keep swiping to go back to following whichever needs you |
 | Hold | Shows the session details |
 
 ### More than one session
@@ -103,11 +107,11 @@ When several Claude sessions are open, each extra one appears as a mini mascot a
 
 ### The whole Touch Bar
 
-With **Use the whole Touch Bar** on (menu bar icon, on by default), Touchbar Claude takes the full width of the bar instead of sitting next to the Control Strip:
+With **Use the whole Touch Bar** on (Settings…, on by default), Touchbar Claude takes the full width of the bar instead of sitting next to the Control Strip:
 
-| Mascot | Status | Live gauges | Session chips | Buttons |
-|---|---|---|---|---|
-| The animated mascot | What Claude is doing and for how long | Model, context used, plan usage (in Terminal) and project, always visible | One chip per other session: tap to jump to it | **Open** the session, show **Details**, **Hide** the bar to get the Control Strip back |
+| Stage | Status | Activity trail | Live gauges | Session chips | Buttons |
+|---|---|---|---|---|---|
+| The mascot with room to move: it walks a path of flags, one per plan step, and one mini Claude appears per running subagent. A ground line, plus a sun or moon by time of day | What Claude is doing, on which file or command, the plan step and the time | An icon for each of the latest tool calls, failures in red | Model, a context gauge against the model's real window (1M for Opus and Fable), and plan usage (in Terminal) | One chip per other session: tap to jump to it | **Open** the session, show **Details**, **Hide** the bar to get the Control Strip back |
 
 Tapping the Touch Bar icon in the Control Strip brings it back after you hide it. Turn the setting off to keep macOS's Control Strip (brightness, volume) visible all the time.
 
@@ -115,21 +119,23 @@ If the Touch Bar goes blank or gets stuck (it happens on macOS 26), choose **Res
 
 ### Answer permission prompts on the Touch Bar
 
-When this is switched on (menu bar icon → **Answer permission prompts on the Touch Bar**, off by default), Claude's permission prompts also show up on the bar, for example "Allow Bash? rm -rf node_modules":
+When this is switched on (**Settings… → Answer permission prompts on the Touch Bar**, off by default), Claude's permission prompts also show up on the bar, for example "Allow Bash? rm -rf node_modules":
 
 - **Deny:** tap.
 - **Allow:** touch and hold, so a stray touch can't approve anything.
+- **Always:** touch and hold to allow and add Claude Code's suggested allow rule for it, so it won't ask again. It only appears when Claude Code suggests one, and only passes on "allow" rules and "allow this folder" (never permission-mode changes).
 - If you don't answer on the Touch Bar within 20 seconds, Claude Code asks you as usual.
 
 Claude Code's own prompt still appears at the same time, so you can answer in either place. If you answer in Claude Code, the Touch Bar buttons go away.
 
 It works through Claude Code's `PermissionRequest` hook (`hooks/claudebar-permission.sh`), tested with Claude Code 2.1.331. The hook does nothing while the setting is off or the app isn't running.
 
-### Look and sound
+### Settings
 
-Menu bar icon → **Look and sound**:
+Menu bar icon → **Settings…** (⌘,) has every option in one window:
 
 - **Colour:** Clay, Ocean, Forest, Grape, Rose, Gold or Snow.
+- **Colour by project:** each project gets its own colour, so you can tell sessions apart.
 - **Outfit:** match the model (default), party hat, glasses, scarf, headphones, or nothing.
 - **Crisp pixels:** sharp pixel edges (on by default).
 - **Smooth motion (60 fps):** on by default. The bar only redraws what moves, and slows down when nothing much is happening (24 fps idle, 12 fps while meditating). While Claude works it uses roughly 13% CPU on an Intel MacBook Pro. Turn it off to cap it at 30 fps and save more battery.
@@ -225,12 +231,28 @@ You only need to install once. After that:
 - **Start it** (for example after restarting your Mac): `open "build/Touchbar Claude.app"`
 - **After changing the code:** `./build.sh`, then quit Touchbar Claude from its menu bar icon and open it again
 - **Preview an animation:** menu bar icon → Preview animation (grouped into Moods, Tools, Moments, Idle tricks and Model personalities)
-- **Change its look or sounds:** menu bar icon → Look and sound
+- **Change its look, sounds or Touch Bar options:** menu bar icon → Settings…
 - **Stop it:** menu bar icon → Quit Touchbar Claude
 
 ### Changing the animations
 
-The mascot is drawn in code from rectangles, frame by frame. The original animations are near the top of `Sources/Mascot.swift`, and everything this fork adds is at the end of it, under "Living Claude". Which tool gets which animation is decided by `activity(for:)` in `Sources/main.swift`, and timings like `meditateAfter` and `minActivityHold` are next to it.
+The mascot is drawn in code from rectangles, frame by frame. The original animations are in `Sources/Mascot.swift`. This fork's additions are in:
+
+- `Sources/Mascot+Living.swift`: poses for each tool, mood and trick.
+- `Sources/Mascot+Stage.swift`: how scenes are put together (personalities, transitions, gestures, the wide stage).
+- `Sources/Mascot+Props.swift`: props and effects.
+- `Sources/FullBar.swift`: the full-width bar layout.
+- `Sources/Settings.swift`: the Settings window.
+
+Which tool gets which animation is decided by `activity(for:)` in `Sources/main.swift`, and timings like `meditateAfter` and `minActivityHold` are next to it.
+
+To check your changes without waiting for Claude, render every animation into one image:
+
+```bash
+./tools/snapshots.sh
+```
+
+It writes `build/snapshots.png`. Add a word to render only matching scenes, for example `./tools/snapshots.sh wide`.
 
 <br>
 

@@ -14,8 +14,24 @@ struct SessionDetails: Equatable {
     var lastResultError = false
     var lastResultTest = false
     var lastSkill = ""        // the skill most recently started
+    // What Claude is doing right now and how the task is going.
+    var lastToolName = ""     // e.g. "Edit"
+    var lastToolDetail = ""   // e.g. "FullBar.swift", "npm test", "github.com"
+    var planDone = 0, planTotal = 0
+    var runningAgents = 0
+    var compactions = 0
+    var trail: [TrailItem] = []          // the latest tool calls, oldest first
+    var failStreak = 0, testStreak = 0
+    var filesEdited = 0, commandsRun = 0, filesRead = 0   // since your latest prompt
 
     var modelName: String { Self.prettyModel(model) }
+
+    /// The context window for this model when Claude Code hasn't told us (only Terminal sessions
+    /// with the status line do). Opus and Fable default to 1M tokens; "[1m]" marks it too.
+    var estimatedContextLimit: Int {
+        let m = model.lowercased()
+        return m.contains("[1m]") || m.contains("opus") || m.contains("fable") ? 1_000_000 : 200_000
+    }
 
     /// The model id without its "[1m]" marker or release date ("-20251001", or "@20251001" on Vertex).
     static func baseModel(_ id: String) -> String {
@@ -34,6 +50,12 @@ struct SessionDetails: Equatable {
     }
 }
 
+struct TrailItem: Equatable {
+    let id: String
+    let tool: String
+    var failed = false
+}
+
 /// Reads transcripts incrementally (only the bytes appended since the last read).
 final class TranscriptReader {
     private struct Cache {
@@ -41,6 +63,9 @@ final class TranscriptReader {
         var details = SessionDetails()
         var tail = Data()
         var uses: [String: Bool] = [:]   // tool_use id -> is it a test run
+        var agents: Set<String> = []      // subagent tool_use ids still running
+        var edited: Set<String> = []      // files edited since the latest prompt
+        var plan: [String] = []           // plan step statuses
     }
     private static let testCommand = try! NSRegularExpression(pattern:
         "(^|[\\s;&|(])((npm|pnpm|yarn|bun)( run)? test|pytest|jest|vitest|go test|cargo test|swift test|xcodebuild[^\\n]* test|rspec|phpunit|mix test|gradlew? test|mvn test|make test|ctest|tox)\\b")
@@ -70,16 +95,80 @@ final class TranscriptReader {
         return c.details
     }
 
+    /// Records a tool call: what it touches, task counters, plan progress, subagents and the trail.
+    private func noteTool(_ name: String, _ input: [String: Any], id: String, in c: inout Cache) {
+        var d = c.details
+        let file = (input["file_path"] as? String ?? input["notebook_path"] as? String).map { ($0 as NSString).lastPathComponent }
+        var detail = file ?? ""
+        switch name {
+        case "Edit", "MultiEdit", "Write", "NotebookEdit":
+            if let f = input["file_path"] as? String ?? input["notebook_path"] as? String { c.edited.insert(f) }
+            d.filesEdited = c.edited.count
+        case "Read": d.filesRead += 1
+        case "Bash":
+            d.commandsRun += 1
+            detail = (input["command"] as? String ?? "").components(separatedBy: "\n").first ?? ""
+        case "Grep", "Glob": detail = input["pattern"] as? String ?? ""
+        case "WebFetch": detail = URL(string: input["url"] as? String ?? "")?.host ?? ""
+        case "WebSearch": detail = input["query"] as? String ?? ""
+        case "Skill": detail = input["skill"] as? String ?? ""
+        case "Task", "Agent":
+            detail = input["description"] as? String ?? ""
+            c.agents.insert(id)
+            d.runningAgents = c.agents.count
+        case "TodoWrite":
+            let todos = input["todos"] as? [[String: Any]] ?? []
+            c.plan = todos.map { $0["status"] as? String ?? "" }
+        default:
+            if name.hasSuffix("update_plan") {                 // the desktop app's task list
+                if let items = input["items"] as? [[String: Any]] {
+                    c.plan = items.map { $0["status"] as? String ?? "" }
+                } else if input["advance"] as? Bool == true, let i = c.plan.firstIndex(of: "in_progress") {
+                    c.plan[i] = "completed"
+                    if i + 1 < c.plan.count { c.plan[i + 1] = "in_progress" }
+                } else if let done = input["done"] as? [Int] {
+                    for n in done where n >= 1 && n <= c.plan.count { c.plan[n - 1] = "completed" }
+                }
+            } else if name.hasSuffix("wrap_up") {
+                c.plan = c.plan.map { _ in "completed" }
+            }
+        }
+        d.planTotal = c.plan.count
+        d.planDone = c.plan.filter { $0 == "completed" }.count
+        d.lastToolName = name
+        d.lastToolDetail = String(detail.prefix(60))
+        d.trail.append(TrailItem(id: id, tool: name))
+        if d.trail.count > 16 { d.trail.removeFirst(d.trail.count - 16) }
+        c.details = d
+    }
+
     private func apply(_ line: Data, to c: inout Cache) {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
         if (obj["isSidechain"] as? Bool) == true { return }   // subagent traffic: not the main context
-        if obj["subtype"] as? String == "compact_boundary" { c.details.contextTokens = 0 }   // unknown until the next reply
-        if obj["type"] as? String == "user", let msg = obj["message"] as? [String: Any],
-           let content = msg["content"] as? [[String: Any]] {
+        if obj["subtype"] as? String == "compact_boundary" {   // context unknown until the next reply
+            c.details.contextTokens = 0
+            c.details.compactions += 1
+        }
+        if obj["type"] as? String == "user", let msg = obj["message"] as? [String: Any] {
+            let content = msg["content"] as? [[String: Any]] ?? []
+            let isPrompt = msg["content"] is String
+                || (!content.isEmpty && !content.contains { $0["type"] as? String == "tool_result" })
+            if isPrompt && obj["isMeta"] as? Bool != true {     // you typed something: a new task starts
+                c.details.filesEdited = 0; c.details.commandsRun = 0; c.details.filesRead = 0
+                c.edited.removeAll()
+            }
             for b in content where b["type"] as? String == "tool_result" {
+                let id = b["tool_use_id"] as? String ?? ""
+                let failed = b["is_error"] as? Bool ?? false
+                let test = c.uses[id] ?? false
                 c.details.resultCount += 1
-                c.details.lastResultError = b["is_error"] as? Bool ?? false
-                c.details.lastResultTest = c.uses[b["tool_use_id"] as? String ?? ""] ?? false
+                c.details.lastResultError = failed
+                c.details.lastResultTest = test
+                c.agents.remove(id)
+                c.details.runningAgents = c.agents.count
+                if let i = c.details.trail.lastIndex(where: { $0.id == id }) { c.details.trail[i].failed = failed }
+                c.details.failStreak = failed ? c.details.failStreak + 1 : 0
+                if test { c.details.testStreak = failed ? 0 : c.details.testStreak + 1 }
             }
             return
         }
@@ -93,7 +182,9 @@ final class TranscriptReader {
                     isTest = Self.testCommand.firstMatch(in: cmd, range: NSRange(cmd.startIndex..., in: cmd)) != nil
                 }
                 if name == "Skill" { c.details.lastSkill = input["skill"] as? String ?? "" }
-                c.uses[b["id"] as? String ?? ""] = isTest
+                let id = b["id"] as? String ?? ""
+                c.uses[id] = isTest
+                noteTool(name, input, id: id, in: &c)
             }
         }
         guard obj["type"] as? String == "assistant", let msg = obj["message"] as? [String: Any],

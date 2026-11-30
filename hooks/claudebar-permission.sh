@@ -31,6 +31,10 @@ printf '%s' "$input" | "$HOME/.claude/claudebar/claudebar-hook.sh" waiting >/dev
 id="${sid:-default}-$now-$$"
 req="$dir/request-$id"
 ans="$dir/answer-$id"
+sug="$dir/suggest-$id"
+# Claude Code's suggested "always allow" rule, for the Touch Bar's Always button. The app only
+# passes back "addRules ... allow" entries from it.
+printf '%s' "$input" | plutil -extract permission_suggestions json -o - - > "$sug" 2>/dev/null || rm -f "$sug"
 printf '%s\n%s\n%s\n' "$sid" "$tool" "$summary" > "$req.tmp" && mv -f "$req.tmp" "$req"
 
 wait=$(cat "$dir/wait" 2>/dev/null | tr -cd '0-9')
@@ -39,7 +43,7 @@ answer=""
 i=0
 state="$HOME/.claude/claudebar/sessions/${sid:-default}"
 while [ $i -lt $((wait * 5)) ]; do
-  if [ -f "$ans" ]; then answer=$(cat "$ans"); break; fi
+  if [ -f "$ans" ]; then answer=$(head -n 1 "$ans"); rules=$(tail -n +2 "$ans"); break; fi
   # Answered in Claude Code itself (the session moved on), or Claude Code quit: stop waiting.
   if [ $i -ge 5 ]; then
     read -r st _rest < "$state" 2>/dev/null
@@ -49,9 +53,11 @@ while [ $i -lt $((wait * 5)) ]; do
   sleep 0.2
   i=$((i + 1))
 done
-rm -f "$req" "$ans"
+rm -f "$req" "$ans" "$sug"
 
 case "$answer" in
+  always)
+    printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedPermissions":%s}}}\n' "${rules:-[]}" ;;
   allow)
     printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}\n' ;;
   deny)
