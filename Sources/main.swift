@@ -53,7 +53,13 @@ final class StatusModel {
     private(set) var animStart = CACurrentMediaTime()
     private(set) var sessions: [Session] = []
     private var lastPoll = 0.0
-    private var preview: (mood: Mood, until: Double)?
+    private var preview: (mood: Mood, activity: Activity?, until: Double)?
+    /// Which animation plays within the mood: per tool while working, meditation when idle a while.
+    private(set) var activity: Activity = .none
+    private var activityStart = CACurrentMediaTime()
+    private var activityMood: Mood?                  // the mood `activity` was picked for
+    static let minActivityHold: Double = 2           // tools change fast: keep each animation this long
+    static let meditateAfter: Double = 180           // idle this long, then sit down and meditate
     var onMoodChange: ((Mood) -> Void)?
 
     func tick() {
@@ -66,13 +72,65 @@ final class StatusModel {
             if now < p.until { m = p.mood } else { preview = nil }
         }
         setMood(m)
+        updateActivity(now)
     }
 
-    func startPreview(_ m: Mood) {
-        preview = (m, CACurrentMediaTime() + (m == .done ? 20 : 12))
+    func startPreview(_ m: Mood, activity a: Activity? = nil) {
+        preview = (m, a, CACurrentMediaTime() + (m == .done ? 20 : 12))
         mood = m == .idle ? .working : .idle   // force a change so the animation restarts
+        activityMood = nil
         lastPoll = 0
         tick()
+    }
+
+    private func updateActivity(_ now: Double) {
+        let fresh = activityMood != mood
+        var want: Activity?
+        if let p = preview, let a = p.activity {
+            want = a
+        } else {
+            switch mood {
+            case .working:
+                if let s = working.max(by: { $0.updated < $1.updated }) {
+                    want = Self.activity(for: s.tool)
+                } else {
+                    want = .build
+                }
+            case .idle:
+                // Start on an idle-loop boundary, when the mascot is standing still at home.
+                let start = (Self.meditateAfter / idleLoop).rounded(.up) * idleLoop
+                want = now - animStart >= start ? .meditate : Activity.none
+            default:
+                want = Activity.none
+            }
+        }
+        if want == nil {                          // a bookkeeping tool: keep showing the last real one
+            if !fresh && activity.isWork { return }
+            want = .think
+        }
+        guard let w = want, w != activity || fresh else { return }
+        if !fresh && preview == nil && mood == .working && now - activityStart < Self.minActivityHold { return }
+        activity = w
+        activityStart = now
+        activityMood = mood
+    }
+
+    /// The animation for a tool, or nil for tools that are only bookkeeping (keep the current one).
+    static func activity(for tool: String) -> Activity? {
+        switch tool {
+        case "": return .think
+        case "Read", "NotebookRead": return .read
+        case "Grep", "Glob", "LS": return .search
+        case "Edit", "MultiEdit", "Write", "NotebookEdit": return .edit
+        case "Bash", "BashOutput", "KillShell", "Monitor": return .bash
+        case "WebFetch", "WebSearch": return .web
+        case "Task", "Agent": return .agent
+        case "TodoWrite", "ToolSearch", "Skill", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode": return nil
+        default:
+            if tool.hasPrefix("mcp__ccd_") { return nil }
+            if tool.hasPrefix("mcp__Claude_Browser__") || tool.hasPrefix("mcp__claude-in-chrome__") { return .web }
+            return .build
+        }
     }
 
     private func setMood(_ m: Mood) {
@@ -195,6 +253,14 @@ final class StatusModel {
     // MARK: Text for the bar
 
     func scene() -> Scene {
+        var sc = baseScene()
+        sc.activity = activity
+        sc.at = CACurrentMediaTime() - activityStart
+        if sc.activity == .meditate { sc.subtitle = "Meditating · waiting for your prompt" }
+        return sc
+    }
+
+    private func baseScene() -> Scene {
         let t = CACurrentMediaTime() - animStart
         let now = Date().timeIntervalSince1970
         let isPreview = preview != nil
@@ -213,7 +279,7 @@ final class StatusModel {
                 sub = "\(Self.label(for: s.tool)) · \(Self.duration(now - s.workStart))"
                 if w.count > 1 { sub += " · \(w.count) sessions" }
             } else {
-                sub = "Editing files · \(Self.duration(t))"
+                sub = "\(Self.previewLabel(activity)) · \(Self.duration(t))"
             }
             // A new spinner verb every few seconds, starting somewhere different each prompt.
             let seed = Int(working.first?.workStart ?? 0) % SpinnerVerbs.all.count
@@ -225,6 +291,19 @@ final class StatusModel {
                 sub = "Finished in \(Self.duration(s.since - s.workStart))"
             }
             return Scene(mood: .done, t: t, title: "Done!", subtitle: sub)
+        }
+    }
+
+    static func previewLabel(_ a: Activity) -> String {
+        switch a {
+        case .think: return "Thinking"
+        case .read: return "Reading files"
+        case .search: return "Searching the code"
+        case .edit: return "Editing files"
+        case .bash: return "Running a command"
+        case .web: return "Browsing the web"
+        case .agent: return "Running a subagent"
+        default: return "Building"
         }
     }
 
@@ -460,10 +539,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         auto.state = autoShow ? .on : .off
         menu.addItem(.separator())
         let previewMenu = NSMenu()
-        for (title, m) in [("Idle", Mood.idle), ("Building", .working), ("Needs you", .waiting), ("Done + flag", .done)] {
+        let previews: [(String, Mood, Activity?)] = [
+            ("Idle", .idle, nil), ("Meditating (idle a while)", .idle, .meditate), ("-", .idle, nil),
+            ("Thinking (meditating)", .working, .think), ("Reading files", .working, .read),
+            ("Searching the code", .working, .search), ("Editing files", .working, .edit),
+            ("Running a command", .working, .bash), ("Browsing the web", .working, .web),
+            ("Running a subagent", .working, .agent), ("Building (other tools)", .working, .build), ("-", .idle, nil),
+            ("Needs you", .waiting, nil), ("Done + flag", .done, nil),
+        ]
+        for (title, m, a) in previews {
+            if title == "-" { previewMenu.addItem(.separator()); continue }
             let it = previewMenu.addItem(withTitle: title, action: #selector(preview(_:)), keyEquivalent: "")
             it.target = self
-            it.representedObject = m.rawValue
+            it.representedObject = m.rawValue + ":" + (a?.rawValue ?? "")
         }
         let p = menu.addItem(withTitle: "Preview animation", action: nil, keyEquivalent: "")
         menu.setSubmenu(previewMenu, for: p)
@@ -483,9 +571,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     @objc private func preview(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let m = Mood(rawValue: raw) else { return }
+        guard let raw = sender.representedObject as? String else { return }
+        let parts = raw.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard let m = Mood(rawValue: parts[0]) else { return }
         showBar()
-        model.startPreview(m)
+        model.startPreview(m, activity: parts.count > 1 ? Activity(rawValue: parts[1]) : nil)
     }
 
     private static func menuIcon() -> NSImage {

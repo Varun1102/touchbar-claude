@@ -8,7 +8,7 @@ import QuartzCore
 enum Mood: String { case idle, working, waiting, done }
 
 struct ArmPose { var dx: CGFloat = 0; var dy: CGFloat = 0; var rot: CGFloat = 0 }
-enum EyeStyle { case normal, focused, happy }
+enum EyeStyle { case normal, focused, happy, closed }
 
 struct Pose {
     var gx: CGFloat = 0, gy: CGFloat = 0
@@ -19,6 +19,7 @@ struct Pose {
     var legSY: [CGFloat] = [1, 1, 1, 1]
     var legLift: [CGFloat] = [0, 0, 0, 0]
     var rArmHidden = false
+    var lArmHidden = false
     var rArmReach: CGFloat = 0    // extra arm length out to the right (the arm stays rooted in the body)
     var legUpperDX: CGFloat = 0
     var legHipPivot = false       // walking: legs swing from the hip (and get clipped by the ground)   // two-part legs: feet stay planted, the upper part sways with the body
@@ -29,6 +30,8 @@ struct Scene {
     var t: Double          // seconds since this mood started
     var title: String
     var subtitle: String
+    var activity: Activity = .none   // which animation to play within the mood (per tool, meditation)
+    var at: Double = 0               // seconds since this activity started
 }
 
 // MARK: - Geometry & palette
@@ -129,7 +132,7 @@ private let walkDuration = 1.5
 private let restDuration = 0.6      // short pause before looking around (walk starts at 4 s)
 private let restAfterWalk = 1.8    // breathe and blink after arriving
 private let idleHalf = restDuration + lookDuration + walkDuration + restAfterWalk
-private let idleLoop = idleHalf * 2
+let idleLoop = idleHalf * 2   // internal: the model starts meditating on a loop boundary
 
 private func power3InOut(_ x: Double) -> Double { x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2 }
 private func sineOut(_ x: Double) -> Double { sin(x * .pi / 2) }
@@ -392,9 +395,13 @@ enum Renderer {
         let t = sc.t
         switch sc.mood {
         case .idle:
-            var p = idlePose(t)
-            if compact { p.gx = 0 }
-            drawMascot(c, p)
+            if sc.activity == .meditate {
+                drawMeditation(c, sc.at)
+            } else {
+                var p = idlePose(t)
+                if compact { p.gx = 0 }
+                drawMascot(c, p)
+            }
 
         case .waiting:
             let p = waitingPose(t)
@@ -402,9 +409,7 @@ enum Renderer {
             drawBubble(c, t)
 
         case .working:
-            if !compact { drawWall(c, t) }
-            drawMascot(c, workingPose(t), prop: drawHammer)
-            drawSparks(c, t)
+            drawWorking(c, sc, compact: compact)
 
         case .done:
             drawConfetti(c, t)      // behind the mascot
@@ -471,7 +476,8 @@ enum Renderer {
         c.saveGState()
         applyBody(c, p)
         c.setFillColor(C.clay)
-        var arms = [(p.lArm, G.lArm, G.lPivot)]
+        var arms: [(ArmPose, CGRect, CGPoint)] = []
+        if !p.lArmHidden { arms.append((p.lArm, G.lArm, G.lPivot)) }
         if !p.rArmHidden {
             var r = G.rArm; r.size.width += p.rArmReach
             arms.append((p.rArm, r, G.rPivot))
@@ -510,6 +516,11 @@ enum Renderer {
                 c.fill(CGRect(x: cx - 6, y: hy, width: 12, height: 6))
                 c.fill(CGRect(x: cx - 12, y: hy + 6, width: 6, height: 6))
                 c.fill(CGRect(x: cx + 6, y: hy + 6, width: 6, height: 6))
+            case .closed:
+                // Peaceful closed eyes: a small upturned arc.
+                c.fill(CGRect(x: x, y: y + 6, width: G.eyeSize, height: 3))
+                c.fill(CGRect(x: x - 3, y: y + 3, width: 3, height: 3))
+                c.fill(CGRect(x: x + G.eyeSize, y: y + 3, width: 3, height: 3))
             }
         }
     }
@@ -767,5 +778,403 @@ enum Renderer {
         let subX = x + titleCol + 10
         sub.draw(with: NSRect(x: subX, y: y + (th - sub.size().height) / 2 + 0.5, width: max(0, maxX - subX), height: sub.size().height),
                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+}
+
+// MARK: - Activities: per-tool working animations and meditation
+//
+// While Claude works, the animation follows the tool it is using (see StatusModel.activity(for:)).
+// Meditation plays while Claude is thinking (before its first tool) and after a few minutes idle.
+
+enum Activity: String, CaseIterable {
+    case none, build, think, read, search, edit, bash, web, agent, meditate
+    var isWork: Bool { self != .none && self != .meditate }
+}
+
+private enum AC {
+    static let cover = rgb(0x6A9BCC)
+    static let line = rgb(0x9A938A)
+    static let turn = rgb(0xE4DED3)
+    static let glass = CGColor(srgbRed: 0x6A / 255.0, green: 0x9B / 255.0, blue: 0xCC / 255.0, alpha: 0.35)
+    static let green = rgb(0x8BD17C)
+    static let screen = rgb(0x101010)
+    static let lap = rgb(0xB8603F)
+}
+
+private func backOut(_ x: Double) -> Double { 1 + 2.70158 * pow(x - 1, 3) + 1.70158 * pow(x - 1, 2) }
+
+// Read: holds an open book, eyes run along the lines, a page turns.
+private let readPeriod = 2.4
+private let readTurnAt = 1.9
+
+private func readPose(_ t: Double) -> Pose {
+    var p = Pose()
+    breathe(&p, t)
+    let u = fmod(t, readPeriod)
+    p.eyeDY = 3
+    p.eyeDX = u < readTurnAt ? CGFloat(lerp(-4, 4, u / readTurnAt))
+                             : CGFloat(lerp(4, -4, power2InOut(seg(u, readTurnAt, readPeriod))))
+    p.lArm.dx = -6; p.lArm.dy = 14
+    p.rArm.dx = 6; p.rArm.dy = 14
+    return p
+}
+
+// Search: sweeps a magnifying glass up and down, eyes following it.
+private func searchPose(_ t: Double) -> Pose {
+    var p = Pose()
+    blink(&p, t)
+    let s = sin(t * 2 * .pi / 1.6)
+    p.rArm.rot = CGFloat(-25 + 18 * s)
+    p.rArmReach = 11
+    p.eyeDX = 3
+    p.eyeDY = CGFloat(-1 + 2 * s)
+    p.bodyRot = CGFloat(1.5 * s)
+    for i in 0..<4 { p.legRot[i] = p.bodyRot * 0.8 }
+    return p
+}
+
+// Edit: writes lines on a sheet of paper; the pencil tip follows each line.
+private let lineYs: [CGFloat] = [30, 40, 50, 60]
+private let lineStartX: CGFloat = 130, lineLength: CGFloat = 22
+private let lineTime = 0.8, linePause = 0.6
+private let editPeriod = Double(lineYs.count) * lineTime + linePause
+private let pencilFromPivot: CGFloat = 41    // pencil tip distance from the shoulder with no extra reach
+
+/// Where the pencil tip is, which line is being written and how far along it.
+private func penState(_ t: Double) -> (tip: CGPoint, line: Int, prog: Double) {
+    let u = fmod(t, editPeriod)
+    let writing = Double(lineYs.count) * lineTime
+    if u >= writing {                                      // lift the pen back to the top
+        let k = power2InOut(seg(u, writing, editPeriod))
+        let x = lerp(Double(lineStartX + lineLength), Double(lineStartX), k)
+        let y = lerp(Double(lineYs.last!), Double(lineYs[0]), k) - 6 * sin(k * .pi)
+        return (CGPoint(x: x, y: y), lineYs.count, 1)
+    }
+    let i = Int(u / lineTime)
+    let prog = clamp01((u - Double(i) * lineTime) / lineTime)
+    let wobble = 1.5 * sin(t * 45)
+    return (CGPoint(x: Double(lineStartX) + Double(lineLength) * prog, y: Double(lineYs[i]) + wobble), i, prog)
+}
+
+private func editPose(_ t: Double) -> Pose {
+    var p = Pose()
+    blink(&p, t)
+    let tip = penState(t).tip
+    let dx = tip.x - G.rPivot.x, dy = tip.y - G.rPivot.y
+    p.rArm.rot = atan2(dy, dx) * 180 / .pi
+    p.rArmReach = max(0, hypot(dx, dy) - pencilFromPivot)
+    p.eyeDX = 4
+    p.eyeDY = (tip.y - 45) / 10
+    return p
+}
+
+// Bash: types on a little keyboard held in front, looking at a terminal.
+private let keyBeat = 0.11
+
+private func bashPose(_ t: Double) -> Pose {
+    var p = Pose()
+    blink(&p, t)
+    p.lArmHidden = true; p.rArmHidden = true     // both hands are on the keyboard instead
+    p.eyeDX = 4; p.eyeDY = 1
+    p.bodyDY = CGFloat(0.6 * abs(sin(t * 2 * .pi * 4)))
+    return p
+}
+
+// Web: holds up a spinning pixel globe.
+private func webPose(_ t: Double) -> Pose {
+    var p = Pose()
+    breathe(&p, t)
+    blink(&p, t)
+    p.rArm.rot = CGFloat(-55 + 4 * sin(t * 2 * .pi / 1.2))
+    p.rArmReach = 11
+    p.eyeDX = 3; p.eyeDY = -3
+    return p
+}
+
+// Agent: a mini Claude pops up and hammers away while the big one cheers it on.
+private func agentPose(_ t: Double) -> Pose {
+    var p = Pose()
+    breathe(&p, t)
+    blink(&p, t)
+    p.eyeDX = 4
+    p.rArm.rot = CGFloat(-40 + 20 * sin(t * 2 * .pi / 0.8))
+    p.rArmReach = 11
+    return p
+}
+
+// Meditation: sits cross-legged with closed eyes, floating gently, sparkles drifting up.
+private func meditateK(_ t: Double) -> Double { power2Out(seg(t, 0, 0.6)) }   // settling into the pose
+
+private func meditatePose(_ t: Double) -> Pose {
+    var p = Pose()
+    p.eyes = .closed
+    let k = meditateK(t)
+    let float = (1 - cos(t * 2 * .pi / 4)) / 2 * k
+    p.gy = CGFloat(-5 * float)
+    p.bodyDY = CGFloat(18 * k)
+    for i in 0..<4 { p.legSY[i] = CGFloat(1 - k) }
+    p.bodySY = 1 + 0.025 * CGFloat(sin(t * 2 * .pi / 4))
+    p.lArm.dx = CGFloat(-8 * k); p.lArm.dy = CGFloat(15 * k)
+    p.rArm.dx = CGFloat(8 * k); p.rArm.dy = CGFloat(15 * k)
+    return p
+}
+
+extension Renderer {
+    fileprivate static func drawWorking(_ c: CGContext, _ sc: Scene, compact: Bool) {
+        let t = sc.at
+        switch sc.activity {
+        case .think:
+            drawMeditation(c, t)
+        case .read:
+            drawMascot(c, readPose(t), bodyProp: { c in drawBook(c, t) })
+        case .search:
+            drawMascot(c, searchPose(t), prop: { c in drawMagnifier(c) })
+        case .edit:
+            if !compact { drawSheet(c, t) }
+            let p = editPose(t)
+            drawMascot(c, p, prop: { c in drawPencil(c, reach: p.rArmReach) })
+        case .bash:
+            if !compact { drawTerminal(c, t) }
+            drawMascot(c, bashPose(t), bodyProp: { c in drawKeyboard(c, t) })
+        case .web:
+            let p = webPose(t)
+            drawMascot(c, p, bodyProp: { c in drawGlobe(c, t, armRot: p.rArm.rot) })
+        case .agent:
+            drawMascot(c, agentPose(t))
+            if !compact { drawBuddy(c, t) }
+        default:                                  // build: the original hammer and brick wall
+            if !compact { drawWall(c, t) }
+            drawMascot(c, workingPose(t), prop: drawHammer)
+            drawSparks(c, t)
+        }
+    }
+
+    // MARK: Read
+
+    /// Drawn in body space, in front of the lower body; thumbs hold the edges.
+    private static func drawBook(_ c: CGContext, _ t: Double) {
+        let u = fmod(t, readPeriod)
+        c.setFillColor(AC.cover)
+        c.fill(CGRect(x: 15, y: 31, width: 77, height: 28))
+        c.setFillColor(C.paper)
+        c.fill(CGRect(x: 18, y: 33, width: 34, height: 23))
+        c.fill(CGRect(x: 55, y: 33, width: 34, height: 23))
+        c.setFillColor(C.wood)
+        c.fill(CGRect(x: 52, y: 31, width: 3, height: 28))
+        c.setFillColor(AC.line)
+        let widths: [CGFloat] = [26, 22, 28, 18]
+        for (i, y) in ([37, 42, 47, 52] as [CGFloat]).enumerated() {
+            c.fill(CGRect(x: 21, y: y, width: widths[i], height: 2))
+            c.fill(CGRect(x: 58, y: y, width: widths[(i + 2) % 4], height: 2))
+        }
+        if u >= readTurnAt {                       // the right page swings over to the left
+            let k = power2InOut(seg(u, readTurnAt, readPeriod))
+            let w = 34 * CGFloat(abs(1 - 2 * k))
+            let x: CGFloat = k < 0.5 ? 55 : 52 - w
+            c.setFillColor(AC.turn)
+            c.fill(CGRect(x: x, y: 32 - 3 * CGFloat(sin(k * .pi)), width: w, height: 25))
+        }
+        c.setFillColor(C.clay)
+        c.fill(CGRect(x: 12, y: 41, width: 8, height: 8))
+        c.fill(CGRect(x: 87, y: 41, width: 8, height: 8))
+    }
+
+    // MARK: Search
+
+    /// Drawn in right-arm space (long arm: the hand's outer edge is at x 118).
+    private static func drawMagnifier(_ c: CGContext) {
+        let hx = G.rArm.maxX + 11
+        let cx = hx + 16, cy: CGFloat = 33
+        c.setFillColor(C.wood)
+        c.fill(CGRect(x: hx - 4, y: cy - 4, width: 10, height: 8))
+        c.setFillColor(AC.glass)
+        c.fill(CGRect(x: cx - 8, y: cy - 8, width: 16, height: 16))
+        c.setFillColor(C.steel)
+        c.fill(CGRect(x: cx - 8, y: cy - 12, width: 16, height: 4))
+        c.fill(CGRect(x: cx - 8, y: cy + 8, width: 16, height: 4))
+        c.fill(CGRect(x: cx - 12, y: cy - 8, width: 4, height: 16))
+        c.fill(CGRect(x: cx + 8, y: cy - 8, width: 4, height: 16))
+        c.setFillColor(C.paper)
+        c.fill(CGRect(x: cx - 6, y: cy - 6, width: 3, height: 3))
+        c.setFillColor(C.clay)
+        c.fill(CGRect(x: G.rArm.minX, y: G.rArm.minY, width: G.rArm.width + 11, height: G.rArm.height))
+    }
+
+    // MARK: Edit
+
+    /// Drawn in stage space, to the right of the mascot (full bar only).
+    private static func drawSheet(_ c: CGContext, _ t: Double) {
+        let st = penState(t)
+        c.setFillColor(C.paper)
+        c.fill(CGRect(x: lineStartX - 4, y: 22, width: lineLength + 8, height: 46))
+        c.setFillColor(C.flagDark)
+        for (i, y) in lineYs.enumerated() where i <= st.line {
+            let len = i < st.line ? lineLength : lineLength * CGFloat(st.prog)
+            var x: CGFloat = 0
+            while x < len {                        // a slightly wavy scribble, 2-unit steps
+                let wave = CGFloat(Int(x) * 7 % 3) - 1
+                c.fill(CGRect(x: lineStartX + x, y: y - 1 + wave * 0.7, width: 2, height: 2))
+                x += 2
+            }
+        }
+    }
+
+    /// Drawn in right-arm space; `reach` is how far the arm stretches out beyond the hand.
+    private static func drawPencil(_ c: CGContext, reach: CGFloat) {
+        let hx = G.rArm.maxX + reach
+        c.setFillColor(C.gold)
+        c.fill(CGRect(x: hx - 4, y: 30, width: 24, height: 6))
+        c.setFillColor(C.brickNew)
+        c.fill(CGRect(x: hx + 20, y: 30, width: 6, height: 6))
+        c.setFillColor(C.flagDark)
+        c.fill(CGRect(x: hx + 26, y: 31.5, width: 4, height: 3))
+        c.setFillColor(C.clay)
+        c.fill(CGRect(x: G.rArm.minX, y: G.rArm.minY, width: G.rArm.width + reach, height: G.rArm.height))
+    }
+
+    // MARK: Bash
+
+    /// Drawn in body space: a keyboard in front of the body, hands tapping in turn.
+    private static func drawKeyboard(_ c: CGContext, _ t: Double) {
+        c.setFillColor(C.steelDark)
+        c.fill(CGRect(x: 14, y: 46, width: 79, height: 13))
+        let beat = Int(t / keyBeat)
+        var rng = LCG(beat)
+        let hitCol = Int(rng.next() * 10), hitRow = Int(rng.next() * 2)
+        for row in 0..<2 {
+            for col in 0..<10 {
+                c.setFillColor(row == hitRow && col == hitCol ? C.paper : C.steel)
+                c.fill(CGRect(x: 17 + CGFloat(col) * 7.5, y: 48 + CGFloat(row) * 5, width: 6, height: 3.5))
+            }
+        }
+        let leftDown = beat % 2 == 0
+        c.setFillColor(C.clay)
+        c.fill(CGRect(x: 20, y: leftDown ? 40 : 35, width: 20, height: 10))
+        c.fill(CGRect(x: 67, y: leftDown ? 35 : 40, width: 20, height: 10))
+    }
+
+    /// Drawn in stage space (full bar only): a little monitor with commands and output scrolling.
+    private static func drawTerminal(_ c: CGContext, _ t: Double) {
+        let frame = CGRect(x: 124, y: 8, width: 60, height: 52)
+        c.setFillColor(C.flagDark)
+        c.fill(frame)
+        c.fill(CGRect(x: 150, y: 60, width: 8, height: 20))
+        c.fill(CGRect(x: 140, y: 80, width: 28, height: 6))
+        c.setFillColor(AC.screen)
+        c.fill(frame.insetBy(dx: 3, dy: 3))
+        let rowT = 0.7, rows = 5
+        let u = fmod(t, rowT * Double(rows) + 0.8)
+        let n = Int(u / rowT)
+        let widths: [CGFloat] = [30, 40, 24, 36, 18]
+        var cursor = CGPoint(x: 137, y: 14)
+        for r in 0..<min(rows, n + 1) {
+            let y = 14 + CGFloat(r) * 9
+            if r % 2 == 0 {                        // a command being typed after a green prompt
+                let prog = r < n ? 1 : CGFloat(clamp01((u - Double(r) * rowT) / (rowT * 0.8)))
+                c.setFillColor(AC.green)
+                c.fill(CGRect(x: 130, y: y, width: 4, height: 4))
+                c.fill(CGRect(x: 137, y: y, width: widths[r] * prog, height: 4))
+                cursor = CGPoint(x: 138 + widths[r] * prog, y: y)
+            } else {                               // its output appears all at once
+                c.setFillColor(C.steelDark)
+                c.fill(CGRect(x: 130, y: y, width: widths[r], height: 4))
+                cursor = CGPoint(x: 130, y: y + 9)
+            }
+        }
+        if fmod(t, 0.5) < 0.25 && cursor.y < frame.maxY - 6 {
+            c.setFillColor(AC.green)
+            c.fill(CGRect(x: cursor.x, y: cursor.y, width: 3, height: 4))
+        }
+    }
+
+    // MARK: Web
+
+    private static let landMap = [
+        "..##....#.......",
+        ".####..###...#..",
+        "..###..####.###.",
+        "...##...##..####",
+        "....#...#....##.",
+        "...##..##.....#.",
+        "....#..#......#.",
+        "..............#.",
+    ].map { Array($0) }
+
+    /// Drawn in body space, sitting on the raised right hand.
+    private static func drawGlobe(_ c: CGContext, _ t: Double, armRot: CGFloat) {
+        let a = rad(armRot)
+        let hand = CGPoint(x: G.rPivot.x + 22 * cos(a), y: G.rPivot.y + 22 * sin(a))
+        let cx = hand.x + 2, cy = hand.y - 18
+        let cell: CGFloat = 3, r: CGFloat = 12
+        let off = Int(t * 6)
+        for row in 0..<8 {
+            for col in 0..<8 {
+                let x = CGFloat(col) * cell - r + cell / 2, y = CGFloat(row) * cell - r + cell / 2
+                guard x * x + y * y <= r * r else { continue }
+                let land = landMap[row][(col + off) % landMap[row].count] == "#"
+                c.setFillColor(land ? AC.green : AC.cover)
+                c.fill(CGRect(x: cx + x - cell / 2, y: cy + y - cell / 2, width: cell, height: cell))
+            }
+        }
+        let o = t * 3                              // a tiny satellite in orbit
+        c.setFillColor(C.paper)
+        c.fill(CGRect(x: cx + 17 * CGFloat(cos(o)) - 1.5, y: cy + 6 * CGFloat(sin(o)) - 1.5, width: 3, height: 3))
+    }
+
+    // MARK: Agent
+
+    /// Drawn in stage space (full bar only): a half-size mascot hammering next to the big one.
+    private static func drawBuddy(_ c: CGContext, _ t: Double) {
+        let s = CGFloat(0.5 * backOut(seg(t, 0, 0.4)))
+        guard s > 0.01 else { return }
+        c.saveGState()
+        c.translateBy(x: 140, y: G.ground * (1 - s))   // feet stay on the ground while it pops up
+        c.scaleBy(x: s, y: s)
+        drawMascot(c, workingPose(t + 0.3), prop: drawHammer)
+        c.restoreGState()
+    }
+
+    // MARK: Meditation
+
+    fileprivate static func drawMeditation(_ c: CGContext, _ t: Double) {
+        let k = meditateK(t)
+        drawZen(c, t, k: k)
+        let p = meditatePose(t)
+        drawMascot(c, p, bodyProp: { c in drawLap(c, k: k, pose: p) })
+    }
+
+    /// Sparkles drifting up on both sides, shrinking as they rise.
+    private static func drawZen(_ c: CGContext, _ t: Double, k: Double) {
+        let colors = [C.gold, C.paper, AC.cover]
+        for i in 0..<6 {
+            let ph = fmod(t / 3.2 + Double(i) / 6, 1)
+            let side: CGFloat = i % 2 == 0 ? -1 : 1
+            let x = G.body.midX + side * (62 + CGFloat(i / 2) * 9) + CGFloat(sin(t * 1.3 + Double(i)) * 3)
+            let y = 70 - CGFloat(ph) * 85
+            let sz = (CGFloat(4 * (1 - ph)) + 1) * CGFloat(k)
+            c.setFillColor(colors[i % 3])
+            c.fill(CGRect(x: x, y: y, width: sz, height: sz))
+        }
+    }
+
+    /// Drawn in body space: crossed legs under the body, hands resting on the knees.
+    private static func drawLap(_ c: CGContext, k: Double, pose p: Pose) {
+        let kk = CGFloat(k)
+        let bottom: CGFloat = 68                   // body space: lands on the ground at bodyDY 18
+        let thighs = 6 * kk, shins = 8 * kk
+        c.setFillColor(AC.lap)
+        c.fill(CGRect(x: 2, y: bottom - shins - thighs, width: 103, height: thighs))
+        c.fill(CGRect(x: -6, y: bottom - shins, width: 119, height: shins))
+        c.setFillColor(C.clay)                     // feet tucked in front
+        c.fill(CGRect(x: 36, y: bottom - shins + 1, width: 14, height: max(0, shins - 2)))
+        c.fill(CGRect(x: 57, y: bottom - shins + 1, width: 14, height: max(0, shins - 2)))
+        // Hands drawn again on top of the knees, with a small glow between finger and thumb.
+        let l = G.lArm.offsetBy(dx: p.lArm.dx, dy: p.lArm.dy)
+        let r = G.rArm.offsetBy(dx: p.rArm.dx, dy: p.rArm.dy)
+        c.fill(l); c.fill(r)
+        guard k > 0.9 else { return }
+        c.setFillColor(C.gold)
+        c.fill(CGRect(x: l.midX - 1.5, y: l.midY - 1.5, width: 3, height: 3))
+        c.fill(CGRect(x: r.midX - 1.5, y: r.midY - 1.5, width: 3, height: 3))
     }
 }
