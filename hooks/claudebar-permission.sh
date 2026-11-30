@@ -37,8 +37,15 @@ wait=$(cat "$dir/wait" 2>/dev/null | tr -cd '0-9')
 [ -z "$wait" ] && wait=20
 answer=""
 i=0
+state="$HOME/.claude/claudebar/sessions/${sid:-default}"
 while [ $i -lt $((wait * 5)) ]; do
   if [ -f "$ans" ]; then answer=$(cat "$ans"); break; fi
+  # Answered in Claude Code itself (the session moved on), or Claude Code quit: stop waiting.
+  if [ $i -ge 5 ]; then
+    read -r st _rest < "$state" 2>/dev/null
+    [ "$st" = "waiting" ] || break
+    kill -0 "$PPID" 2>/dev/null || break
+  fi
   sleep 0.2
   i=$((i + 1))
 done

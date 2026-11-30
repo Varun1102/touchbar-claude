@@ -150,6 +150,7 @@ final class StatusModel {
             let id = String(f.dropFirst(8))
             let url = dir.appendingPathComponent(f)
             guard !answered.contains(id),
+                  !sessions.contains(where: { id.hasPrefix($0.id + "-") && $0.state != "waiting" }),   // answered in Claude Code
                   let d = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
                   Date().timeIntervalSince(d) < Double(Self.approvalWait) + 2,
                   let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
