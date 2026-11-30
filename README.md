@@ -101,6 +101,28 @@ It reads the model from your session and dresses up to match:
 
 When several Claude sessions are open, each extra one appears as a mini mascot at the right end of the bar, showing whether it's working, waiting or done.
 
+### The whole Touch Bar
+
+With **Use the whole Touch Bar** on (menu bar icon, on by default), Touchbar Claude takes the full width of the bar instead of sitting next to the Control Strip:
+
+| Mascot | Status | Live gauges | Session chips | Buttons |
+|---|---|---|---|---|
+| The animated mascot | What Claude is doing and for how long | Model, context used, plan usage (in Terminal) and project, always visible | One chip per other session: tap to jump to it | **Open** the session, show **Details**, **Hide** the bar to get the Control Strip back |
+
+Tapping the Touch Bar icon in the Control Strip brings it back after you hide it. Turn the setting off to keep macOS's Control Strip (brightness, volume) visible all the time.
+
+If the Touch Bar goes blank or gets stuck (it happens on macOS 26), choose **Reset Touch Bar** from the menu.
+
+### Answer permission prompts on the Touch Bar
+
+When this is switched on (menu bar icon → **Answer permission prompts on the Touch Bar**, off by default), Claude's permission prompts also show up on the bar, for example "Allow Bash? rm -rf node_modules":
+
+- **Deny:** tap.
+- **Allow:** touch and hold, so a stray touch can't approve anything.
+- If you don't answer on the Touch Bar within 20 seconds, Claude Code asks you as usual.
+
+It works through Claude Code's `PermissionRequest` hook (`hooks/claudebar-permission.sh`). The hook does nothing while the setting is off or the app isn't running. Depending on your Claude Code version, the normal prompt may only appear after the hook has finished waiting.
+
 ### Look and sound
 
 Menu bar icon → **Look and sound**:
@@ -108,7 +130,7 @@ Menu bar icon → **Look and sound**:
 - **Colour:** Clay, Ocean, Forest, Grape, Rose, Gold or Snow.
 - **Outfit:** match the model (default), party hat, glasses, scarf, headphones, or nothing.
 - **Crisp pixels:** sharp pixel edges (on by default).
-- **Smooth motion (60 fps):** on by default. At 60 fps the app uses about twice the CPU of 30 fps (roughly 20% vs 10% on an Intel MacBook Pro), so turn it off to save battery.
+- **Smooth motion (60 fps):** on by default. The bar only redraws what moves, and slows down when nothing much is happening (24 fps idle, 12 fps while meditating). While Claude works it uses roughly 13% CPU on an Intel MacBook Pro. Turn it off to cap it at 30 fps and save more battery.
 - **Play sounds:** a chime when Claude is done and an alert when it needs you (off by default).
 
 <br>

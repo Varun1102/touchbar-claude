@@ -2349,29 +2349,33 @@ extension Renderer {
 
     private static func drawOthers(_ c: CGContext, bounds: CGRect, scene sc: Scene) {
         guard !sc.others.isEmpty else { return }
-        let ss = (bounds.height - 4) / (G.ground + 18)
         let start = bounds.maxX - othersWidth(sc)
         c.setFillColor(CGColor(gray: 1, alpha: 0.15))
         c.fill(CGRect(x: start, y: bounds.minY + 5, width: 1, height: bounds.height - 10))
         for (i, m) in sc.others.enumerated() {
             let x = start + 6 + CGFloat(i) * miniSlot
-            let t = sc.t + Double(i) * 0.37
-            c.saveGState()
-            c.translateBy(x: x, y: bounds.maxY - 1 - G.ground * ss)
-            c.scaleBy(x: ss, y: ss)
-            switch m {
-            case .working:
-                drawMascot(c, workingPose(t), prop: drawHammer)
-            case .waiting:
-                drawMascot(c, waitingPose(t)); drawBubble(c, t)
-            case .done:
-                var p = contentPose(t); p.gy = CGFloat(-6 * abs(sin(t * 4)))
-                drawMascot(c, p)
-            case .idle:
-                var p = Pose(); breathe(&p, t); blink(&p, t)
-                drawMascot(c, p)
-            }
-            c.restoreGState()
+            drawMini(c, mood: m, t: sc.t + Double(i) * 0.37, in: CGRect(x: x, y: bounds.minY + 2, width: miniSlot, height: bounds.height - 3))
         }
+    }
+
+    /// A small mascot acting out a mood, fitted to the height of `r` (session chips, other sessions).
+    static func drawMini(_ c: CGContext, mood m: Mood, t: Double, in r: CGRect) {
+        let ss = r.height / (G.ground + 18)
+        c.saveGState()
+        c.translateBy(x: r.minX, y: r.maxY - G.ground * ss)
+        c.scaleBy(x: ss, y: ss)
+        switch m {
+        case .working:
+            drawMascot(c, workingPose(t), prop: drawHammer)
+        case .waiting:
+            drawMascot(c, waitingPose(t)); drawBubble(c, t)
+        case .done:
+            var p = contentPose(t); p.gy = CGFloat(-6 * abs(sin(t * 4)))
+            drawMascot(c, p)
+        case .idle:
+            var p = Pose(); breathe(&p, t); blink(&p, t)
+            drawMascot(c, p)
+        }
+        c.restoreGState()
     }
 }

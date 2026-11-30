@@ -16,7 +16,7 @@ p = sys.argv[1]
 s = json.load(open(p))
 hooks = s.get("hooks", {})
 for ev in list(hooks):
-    hooks[ev] = [g for g in hooks[ev] if not any("claudebar-hook" in h.get("command", "") for h in g.get("hooks", []))]
+    hooks[ev] = [g for g in hooks[ev] if not any("claudebar-" in h.get("command", "") for h in g.get("hooks", []))]
     if not hooks[ev]: del hooks[ev]
 if not hooks: s.pop("hooks", None)
 if "claudebar" in s.get("statusLine", {}).get("command", ""): s.pop("statusLine")
@@ -35,6 +35,9 @@ cp hooks/claudebar-hook.sh "$HOOK_DIR/claudebar-hook.sh"
 chmod +x "$HOOK_DIR/claudebar-hook.sh"
 cp hooks/claudebar-statusline.sh "$HOOK_DIR/claudebar-statusline.sh"
 chmod +x "$HOOK_DIR/claudebar-statusline.sh"
+cp hooks/claudebar-permission.sh "$HOOK_DIR/claudebar-permission.sh"
+chmod +x "$HOOK_DIR/claudebar-permission.sh"
+mkdir -p "$HOOK_DIR/approvals"
 
 [ -f "$SETTINGS" ] && cp "$SETTINGS" "$SETTINGS.claudebar-backup"
 python3 - "$SETTINGS" <<'PY'
@@ -58,6 +61,10 @@ for ev, matcher, st in wanted:
     if matcher: g = {"matcher": matcher, **g}
     groups.append(g)
     hooks[ev] = groups
+# Touch Bar Allow / Deny buttons. Does nothing unless switched on in the app's menu.
+groups = [g for g in hooks.get("PermissionRequest", []) if not any("claudebar-permission" in h.get("command", "") for h in g.get("hooks", []))]
+groups.append({"hooks": [{"type": "command", "command": '"$HOME/.claude/claudebar/claudebar-permission.sh"', "timeout": 60}]})
+hooks["PermissionRequest"] = groups
 # Status line: only claim it if you don't already have one (it prints nothing).
 if "statusLine" not in s:
     s["statusLine"] = {"type": "command", "command": '"$HOME/.claude/claudebar/claudebar-statusline.sh"'}

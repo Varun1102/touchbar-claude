@@ -84,6 +84,11 @@ final class StatusModel {
     private var blendStart = -100.0
     private var pendingBefore: Scene?
     static let blendTime = 0.3
+    /// Other sessions, for the full bar's session chips.
+    private(set) var otherSessions: [(id: String, mood: Mood, project: String)] = []
+    /// A permission prompt waiting for an answer on the Touch Bar (see hooks/claudebar-permission.sh).
+    private(set) var approval: Approval?
+    var approvalsOn = false
 
     func tick() {
         let now = CACurrentMediaTime()
@@ -99,6 +104,7 @@ final class StatusModel {
         setMood(m)
         updateActivity(now)
         refreshLife(now)
+        refreshApprovals()
         if before.mood != mood || before.activity != activity {     // ease out of the old pose
             blendFrom = Renderer.pose(for: before)
             blendStart = now
@@ -122,6 +128,65 @@ final class StatusModel {
         if tapTimes.count >= 4 { setGesture(.dizzy); tapTimes = [] }
         else if tapTimes.count >= 2 && now - tapTimes[tapTimes.count - 2] < 0.45 { setGesture(.bigJump) }
         else { setGesture(.hop) }
+    }
+
+    static let approvalsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/approvals")
+    static let approvalWait = 20          // seconds the hook waits for a Touch Bar answer
+    private var answered: Set<String> = []
+
+    /// Keeps the hook's "enabled" heartbeat fresh while the toggle is on, and picks up prompts.
+    private func refreshApprovals() {
+        let fm = FileManager.default, dir = Self.approvalsDir
+        guard approvalsOn else {
+            approval = nil
+            try? fm.removeItem(at: dir.appendingPathComponent("enabled"))   // the hook then exits at once
+            return
+        }
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? "\(Date().timeIntervalSince1970)".write(to: dir.appendingPathComponent("enabled"), atomically: true, encoding: .utf8)
+        try? "\(Self.approvalWait)".write(to: dir.appendingPathComponent("wait"), atomically: true, encoding: .utf8)
+        var best: (Date, Approval)?
+        for f in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where f.hasPrefix("request-") && !f.hasSuffix(".tmp") {
+            let id = String(f.dropFirst(8))
+            let url = dir.appendingPathComponent(f)
+            guard !answered.contains(id),
+                  let d = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
+                  Date().timeIntervalSince(d) < Double(Self.approvalWait) + 2,
+                  let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            let l = text.components(separatedBy: "\n")
+            let a = Approval(id: id, sid: l[0], tool: l.count > 1 ? l[1] : "", summary: l.count > 2 ? l[2] : "")
+            if best == nil || d > best!.0 { best = (d, a) }
+        }
+        approval = best?.1
+        if answered.count > 50 { answered.removeAll() }
+    }
+
+    /// Answers the prompt on screen; the waiting hook picks it up within a fifth of a second.
+    func answer(allow: Bool) {
+        guard let a = approval else { return }
+        try? (allow ? "allow" : "deny").write(to: Self.approvalsDir.appendingPathComponent("answer-\(a.id)"), atomically: true, encoding: .utf8)
+        answered.insert(a.id)
+        approval = nil
+    }
+
+    /// How often the bar needs redrawing: smooth for motion, slower when calm, to save battery.
+    func frameInterval(smooth: Bool) -> Double {
+        let now = CACurrentMediaTime()
+        let fast = smooth ? 1.0 / 60 : 1.0 / 30
+        if preview != nil || approval != nil || now - blendStart < 0.5 || now - gestureStart < 3 || now - reactionStart < 2.5 { return fast }
+        switch mood {
+        case .working, .done: return fast
+        case .waiting: return 1.0 / 30
+        case .idle: return activity == .meditate ? 1.0 / 12 : 1.0 / 24
+        }
+    }
+
+    static func projectName(sid: String) -> String {
+        let meta = dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
+        let l = (try? String(contentsOf: meta, encoding: .utf8))?.components(separatedBy: "\n") ?? []
+        if l.count > 4, !l[4].isEmpty { return l[4] }
+        if l.count > 1, !l[1].isEmpty { return (l[1] as NSString).lastPathComponent }
+        return "Session"
     }
 
     /// Swipe along the bar: the mascot runs that way and back.
@@ -164,14 +229,16 @@ final class StatusModel {
         let hour = Calendar.current.component(.hour, from: Date())
         night = hour >= 23 || hour < 6
         let focusId = focusSession?.id
-        others = sessions.filter { $0.id != focusId }.compactMap { s -> (Double, Mood)? in
+        let rest = sessions.filter { $0.id != focusId }.compactMap { s -> (Double, Mood, String)? in
             switch s.state {
-            case "working": return wall - s.updated < Self.staleWorking ? (s.updated, .working) : nil
-            case "waiting": return (s.updated, .waiting)
-            case "done": return wall - s.since < Self.doneHold ? (s.updated, .done) : (wall - s.updated < 1800 ? (s.updated, .idle) : nil)
-            default: return wall - s.updated < 1800 ? (s.updated, .idle) : nil
+            case "working": return wall - s.updated < Self.staleWorking ? (s.updated, .working, s.id) : nil
+            case "waiting": return (s.updated, .waiting, s.id)
+            case "done": return wall - s.since < Self.doneHold ? (s.updated, .done, s.id) : (wall - s.updated < 1800 ? (s.updated, .idle, s.id) : nil)
+            default: return wall - s.updated < 1800 ? (s.updated, .idle, s.id) : nil
             }
-        }.sorted { $0.0 > $1.0 }.prefix(3).map { $0.1 }
+        }.sorted { $0.0 > $1.0 }.prefix(3)
+        others = rest.map { $0.1 }
+        otherSessions = rest.map { (id: $0.2, mood: $0.1, project: Self.projectName(sid: $0.2)) }
     }
 
     private func updateActivity(_ now: Double) {
@@ -322,9 +389,12 @@ final class StatusModel {
     // MARK: Jump to the session (tap)
 
     /// Brings the app running the focus session to the front (Terminal, iTerm, VS Code, Claude...).
-    func activateFocusApp() {
+    func activateFocusApp() { activate(sid: focusSession?.id) }
+
+    /// Brings the app running a session to the front.
+    func activate(sid: String?) {
         var target: NSRunningApplication?
-        if let sid = focusSession?.id {
+        if let sid {
             let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
             let lines = (try? String(contentsOf: meta, encoding: .utf8))?
                 .components(separatedBy: "\n") ?? []
@@ -385,6 +455,10 @@ final class StatusModel {
         if let p = preview { p.tweak?(&sc, now - p.start) }
         if sc.activity == .meditate { sc.subtitle = sc.night ? "Sleeping · waiting for your prompt" : "Meditating · waiting for your prompt" }
         if sc.mood == .waiting && sc.t >= 60 { sc.title = "Still need you" }
+        if let a = approval {
+            sc.title = "Allow \(a.toolTitle)?"
+            sc.subtitle = a.summary.isEmpty ? "Claude is asking for permission" : a.summary
+        }
         sc.t *= sc.personality.speed            // Haiku zips, Opus takes its time
         sc.at *= sc.personality.speed
         return sc
@@ -502,6 +576,10 @@ final class MascotView: NSView {
     var onLongPress: (() -> Void)?
     var onPoke: (() -> Void)?
     var onSwipe: ((CGFloat) -> Void)?
+    var onHide: (() -> Void)?
+    /// Width of the full bar view: 660 pt beside the Control Strip, or the whole Touch Bar.
+    var barWidth: CGFloat = MascotView.fullWidth { didSet { invalidateIntrinsicContentSize() } }
+    var allowFlashUntil = 0.0
     private var swallowTap = false
     /// Full bar only: show model / context / usage instead of the status text.
     var detailsUntil: Double = 0
@@ -534,10 +612,11 @@ final class MascotView: NSView {
 
     static let fullWidth: CGFloat = 660
     override var isFlipped: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
+    override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : barWidth, height: 30) }
 
-    @objc private func tapped() {
+    @objc private func tapped(_ g: NSClickGestureRecognizer) {
         if swallowTap { swallowTap = false; return }   // the finger-up that ended a long press
+        if !compact && !showingDetails && handleTap(x: g.location(in: self).x) { return }
         onPoke?()
         onTap?()
     }
@@ -546,6 +625,7 @@ final class MascotView: NSView {
         guard g.state == .began else { return }
         swallowTap = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.swallowTap = false }
+        if !compact && !showingDetails && handleHold(x: g.location(in: self).x) { return }
         onLongPress?()
     }
 
@@ -555,6 +635,8 @@ final class MascotView: NSView {
             Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
             let (d, l) = model.detailInfo()
             DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l)
+        } else if !compact {
+            drawBar(c, dirty: dirtyRect)
         } else {
             Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: compact)
         }
@@ -572,6 +654,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     var fullView: MascotView!
     var statusItem: NSStatusItem!
     var timer: Timer?
+    var widthConstraint: NSLayoutConstraint!
+    var trayItem: NSCustomTouchBarItem!
+    private var lastDraw = 0.0
+    private var lastFullDraw = 0.0
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
     /// Bring the bar back on every status change, Ready included. Closing it with ✕ (or Hide)
@@ -623,7 +709,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             .map { NSAttributedString(string: $0 + "...", attributes: [.font: titleFont]).size().width }
             .max() ?? 82
         fullView = MascotView(model: model, compact: false)
-        fullView.widthAnchor.constraint(equalToConstant: MascotView.fullWidth).isActive = true
+        widthConstraint = fullView.widthAnchor.constraint(equalToConstant: MascotView.fullWidth)
+        widthConstraint.isActive = true
+        fullView.onHide = { [weak self] in self?.hideBar() }
+        applyBarWidth()
         trayView = MascotView(model: model, compact: true)
         trayView.widthAnchor.constraint(equalToConstant: 46).isActive = true
         // Tap: jump to the app running Claude. Long-press: model / context / usage details.
@@ -646,6 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
         let tray = NSCustomTouchBarItem(identifier: trayId)
         tray.view = trayView
+        trayItem = tray
         PrivateTouchBar.addSystemTrayItem(tray)
         PrivateTouchBar.setControlStripPresence(trayId, true)
         PrivateTouchBar.showCloseBox(false)   // no ✕: hide the bar from the menu bar icon instead
@@ -665,19 +755,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     func startTimer() {
         timer?.invalidate()
-        let fps: Double = smoothMotion ? 60 : 30
-        timer = Timer(timeInterval: 1.0 / fps, repeats: true) { [weak self] _ in self?.frame() }
+        timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.frame() }
         RunLoop.main.add(timer!, forMode: .common)
     }
 
     private func frame() {
         model.tick()
         checkScreenshot()
-        fullView.needsDisplay = true
+        model.approvalsOn = approvalsOn
+        // Redraw only as often as the scene needs: fast for motion, slower when calm (saves CPU).
+        let now = CACurrentMediaTime()
+        guard now - lastDraw >= model.frameInterval(smooth: smoothMotion) - 0.004 else { return }
+        lastDraw = now
+        if now - lastFullDraw >= 0.25 || fullView.showingDetails {
+            lastFullDraw = now
+            fullView.needsDisplay = true
+        } else {
+            fullView.setNeedsDisplay(fullView.animatedRect())
+        }
         trayView.needsDisplay = true
     }
 
-    @objc func showBar() { PrivateTouchBar.present(bar, trayId: trayId) }
+    @objc func showBar() { PrivateTouchBar.present(bar, trayId: trayId, fullWidth: fullBar) }
     @objc func hideBar() { PrivateTouchBar.minimize(bar) }
 
     @objc private func toggleKeep(_ sender: NSMenuItem) {
@@ -726,6 +825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let p = menu.addItem(withTitle: "Preview animation", action: nil, keyEquivalent: "")
         menu.setSubmenu(previewMenu, for: p)
         setupLookMenu(menu)
+        setupBarMenu(menu)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Touchbar Claude", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
