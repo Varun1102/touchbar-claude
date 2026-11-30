@@ -53,7 +53,8 @@ final class StatusModel {
     private(set) var animStart = CACurrentMediaTime()
     private(set) var sessions: [Session] = []
     private var lastPoll = 0.0
-    private var preview: (mood: Mood, activity: Activity?, until: Double)?
+    struct Preview { var mood: Mood; var activity: Activity?; var until: Double; var start: Double; var tweak: ((inout Scene, Double) -> Void)? }
+    private var preview: Preview?
     /// Which animation plays within the mood: per tool while working, meditation when idle a while.
     private(set) var activity: Activity = .none
     private var activityStart = CACurrentMediaTime()
@@ -62,10 +63,34 @@ final class StatusModel {
     static let meditateAfter: Double = 60            // idle this long, then sit down and meditate
     var onMoodChange: ((Mood) -> Void)?
 
+    // What the mascot knows beyond the mood: who it is, how the task is going, what you did to it.
+    var look = Look()
+    private(set) var personality: Personality = .unknown
+    private var reaction: Reaction = .none
+    private var reactionStart = -100.0
+    private var seenResults: [String: Int] = [:]
+    private var lastSkill = ""
+    private var longRun = false
+    private var workFor = 0.0
+    private var taskLength = 60.0
+    private var contextShare = 0.0
+    private var night = false
+    private var others: [Mood] = []
+    private var gesture: Gesture = .none
+    private var gestureStart = -100.0
+    private var gestureDir: CGFloat = 1
+    private var tapTimes: [Double] = []
+    private var blendFrom: Pose?
+    private var blendStart = -100.0
+    private var pendingBefore: Scene?
+    static let blendTime = 0.3
+
     func tick() {
         let now = CACurrentMediaTime()
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
+        let before = pendingBefore ?? scene()
+        pendingBefore = nil
         sessions = Self.readSessions()
         var m = computeMood()
         if let p = preview {
@@ -73,14 +98,80 @@ final class StatusModel {
         }
         setMood(m)
         updateActivity(now)
+        refreshLife(now)
+        if before.mood != mood || before.activity != activity {     // ease out of the old pose
+            blendFrom = Renderer.pose(for: before)
+            blendStart = now
+        }
     }
 
-    func startPreview(_ m: Mood, activity a: Activity? = nil) {
-        preview = (m, a, CACurrentMediaTime() + (m == .done ? 20 : 12))
+    func startPreview(_ m: Mood, activity a: Activity? = nil, tweak: ((inout Scene, Double) -> Void)? = nil) {
+        pendingBefore = scene()
+        let now = CACurrentMediaTime()
+        preview = Preview(mood: m, activity: a, until: now + (m == .done ? 20 : 12), start: now, tweak: tweak)
         mood = m == .idle ? .working : .idle   // force a change so the animation restarts
         activityMood = nil
         lastPoll = 0
         tick()
+    }
+
+    /// Tap the mascot: a hop; two quick taps: a flip; keep poking: it gets dizzy.
+    func poke() {
+        let now = CACurrentMediaTime()
+        tapTimes = tapTimes.filter { now - $0 < 1.2 } + [now]
+        if tapTimes.count >= 4 { setGesture(.dizzy); tapTimes = [] }
+        else if tapTimes.count >= 2 && now - tapTimes[tapTimes.count - 2] < 0.45 { setGesture(.bigJump) }
+        else { setGesture(.hop) }
+    }
+
+    /// Swipe along the bar: the mascot runs that way and back.
+    func swipe(_ dir: CGFloat) { gestureDir = dir; setGesture(.run) }
+
+    private func setGesture(_ g: Gesture) { gesture = g; gestureStart = CACurrentMediaTime() }
+
+    private func refreshLife(_ now: Double) {
+        let wall = Date().timeIntervalSince1970
+        let (d, l) = detailInfo()
+        if let d, !d.model.isEmpty { personality = Personality.from(model: d.model) }
+        if let d, d.contextTokens > 0 {
+            let limit = l?.contextLimit ?? (d.model.contains("[1m]") ? 1_000_000 : 200_000)
+            contextShare = Double(d.contextTokens) / Double(limit)
+        } else {
+            contextShare = 0
+        }
+        // React to new tool results: a failed tool gets a facepalm, passing tests a fist pump.
+        if let sid = focusSession?.id, let d {
+            if let seen = seenResults[sid], d.resultCount > seen, mood == .working {
+                if d.lastResultError { reaction = .fail; reactionStart = now }
+                else if d.lastResultTest { reaction = .success; reactionStart = now }
+            }
+            seenResults[sid] = d.resultCount
+            lastSkill = d.lastSkill
+        }
+        if now - reactionStart > 2.5 { reaction = .none }
+        let w = working.max(by: { $0.updated < $1.updated })
+        if let w, mood == .working {
+            workFor = wall - w.workStart
+            longRun = activity == .bash && Self.activity(for: w.tool) == .bash && wall - w.updated > 8
+        } else {
+            workFor = 0; longRun = false
+        }
+        if let s = done.max(by: { $0.since < $1.since }), s.workStart > 0, s.since > s.workStart {
+            taskLength = s.since - s.workStart
+        } else {
+            taskLength = 60
+        }
+        let hour = Calendar.current.component(.hour, from: Date())
+        night = hour >= 23 || hour < 6
+        let focusId = focusSession?.id
+        others = sessions.filter { $0.id != focusId }.compactMap { s -> (Double, Mood)? in
+            switch s.state {
+            case "working": return wall - s.updated < Self.staleWorking ? (s.updated, .working) : nil
+            case "waiting": return (s.updated, .waiting)
+            case "done": return wall - s.since < Self.doneHold ? (s.updated, .done) : (wall - s.updated < 1800 ? (s.updated, .idle) : nil)
+            default: return wall - s.updated < 1800 ? (s.updated, .idle) : nil
+            }
+        }.sorted { $0.0 > $1.0 }.prefix(3).map { $0.1 }
     }
 
     private func updateActivity(_ now: Double) {
@@ -99,7 +190,7 @@ final class StatusModel {
             case .idle:
                 // Start on an idle-loop boundary, when the mascot is standing still at home.
                 let start = (Self.meditateAfter / idleLoop).rounded(.up) * idleLoop
-                want = now - animStart >= start ? .meditate : Activity.none
+                want = (now - animStart) * personality.speed >= start ? .meditate : Activity.none
             default:
                 want = Activity.none
             }
@@ -120,16 +211,33 @@ final class StatusModel {
         switch tool {
         case "": return .think
         case "Read", "NotebookRead": return .read
-        case "Grep", "Glob", "LS": return .search
+        case "Grep", "Glob", "LS", "ToolSearch": return .search
         case "Edit", "MultiEdit", "Write", "NotebookEdit": return .edit
         case "Bash", "BashOutput", "KillShell", "Monitor": return .bash
         case "WebFetch", "WebSearch": return .web
         case "Task", "Agent": return .agent
-        case "TodoWrite", "ToolSearch", "Skill", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode": return nil
+        case "Skill": return .skill
+        case "TodoWrite": return .plan
+        case "SendMessage": return .mail
+        case "AskUserQuestion", "ExitPlanMode", "EnterPlanMode": return nil
         default:
-            if tool.hasPrefix("mcp__ccd_") { return nil }
+            guard tool.hasPrefix("mcp__") else { return .build }
+            if tool.hasPrefix("mcp__ccd_") {          // the desktop app's own bookkeeping tools
+                if tool.contains("update_plan") { return .plan }
+                if tool.contains("start_session") || tool.contains("hand_off") { return .agent }
+                return nil
+            }
             if tool.hasPrefix("mcp__Claude_Browser__") || tool.hasPrefix("mcp__claude-in-chrome__") { return .web }
-            return .build
+            if tool.hasPrefix("mcp__computer-use__") { return .computer }
+            let t = tool.lowercased()
+            let has = { (words: [String]) in words.contains { t.contains($0) } }
+            if has(["mail", "message", "draft", "slack", "forward", "reply"]) { return .mail }
+            if has(["figma", "design", "image", "video", "shader", "diagram", "illustration", "canva", "paint", "3d"]) { return .paint }
+            if has(["sheet", "bigquery", "query", "chart", "analytics", "sql", "dashboard", "metric"]) { return .chart }
+            if has(["calendar", "event", "todo", "task", "issue", "jira", "linear"]) { return .plan }
+            if has(["notion", "doc", "drive", "file", "page", "confluence", "read", "fetch"]) { return .read }
+            if has(["search", "find", "list"]) { return .search }
+            return .mcp
         }
     }
 
@@ -253,10 +361,32 @@ final class StatusModel {
     // MARK: Text for the bar
 
     func scene() -> Scene {
+        let now = CACurrentMediaTime()
         var sc = baseScene()
         sc.activity = activity
-        sc.at = CACurrentMediaTime() - activityStart
-        if sc.activity == .meditate { sc.subtitle = "Meditating · waiting for your prompt" }
+        sc.at = now - activityStart
+        sc.personality = personality
+        sc.look = look
+        sc.reaction = reaction
+        sc.reactionAge = now - reactionStart
+        sc.longRun = longRun
+        sc.taskLength = taskLength
+        sc.workFor = workFor
+        sc.context = contextShare
+        sc.night = night
+        sc.gesture = gesture
+        sc.gestureAge = now - gestureStart
+        sc.gestureDir = gestureDir
+        sc.others = others
+        if let f = blendFrom, now - blendStart < Self.blendTime {
+            sc.blendFrom = f
+            sc.blendK = (now - blendStart) / Self.blendTime
+        }
+        if let p = preview { p.tweak?(&sc, now - p.start) }
+        if sc.activity == .meditate { sc.subtitle = sc.night ? "Sleeping · waiting for your prompt" : "Meditating · waiting for your prompt" }
+        if sc.mood == .waiting && sc.t >= 60 { sc.title = "Still need you" }
+        sc.t *= sc.personality.speed            // Haiku zips, Opus takes its time
+        sc.at *= sc.personality.speed
         return sc
     }
 
@@ -276,7 +406,8 @@ final class StatusModel {
             let w = working.sorted { $0.updated > $1.updated }
             var sub: String
             if let s = w.first, !isPreview {
-                sub = "\(Self.label(for: s.tool)) · \(Self.duration(now - s.workStart))"
+                let what = s.tool == "Skill" && !lastSkill.isEmpty ? "Skill: \(lastSkill)" : Self.label(for: s.tool)
+                sub = "\(what) · \(Self.duration(now - s.workStart))"
                 if w.count > 1 { sub += " · \(w.count) sessions" }
             } else {
                 sub = "\(Self.previewLabel(activity)) · \(Self.duration(t))"
@@ -303,6 +434,13 @@ final class StatusModel {
         case .bash: return "Running a command"
         case .web: return "Browsing the web"
         case .agent: return "Running a subagent"
+        case .skill: return "Using a skill"
+        case .mcp: return "Using a connector"
+        case .computer: return "Using your computer"
+        case .mail: return "Sending a message"
+        case .paint: return "Designing"
+        case .chart: return "Crunching data"
+        case .plan: return "Planning"
         default: return "Building"
         }
     }
@@ -317,7 +455,20 @@ final class StatusModel {
         case "WebFetch", "WebSearch": return "Browsing the web"
         case "Task", "Agent": return "Running a subagent"
         case "TodoWrite": return "Planning"
-        default: return tool.hasPrefix("mcp__") ? "Using a tool" : tool
+        case "Skill": return "Using a skill"
+        case "ToolSearch": return "Finding tools"
+        case "SendMessage": return "Sending a message"
+        default:
+            guard tool.hasPrefix("mcp__") else { return tool }
+            if tool.hasPrefix("mcp__Claude_Browser__") || tool.hasPrefix("mcp__claude-in-chrome__") { return "Browsing the web" }
+            if tool.hasPrefix("mcp__computer-use__") { return "Using your computer" }
+            if tool.contains("update_plan") { return "Planning" }
+            let server = tool.dropFirst(5).components(separatedBy: "__").first ?? ""
+            if server.hasPrefix("ccd_") { return "Thinking" }
+            if server.count >= 30 && server.contains("-") { return "Using a connector" }   // unnamed connector id
+            let pretty = server.replacingOccurrences(of: "plugin_", with: "")
+                .replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ").capitalized
+            return "Using \(pretty)"
         }
     }
 
@@ -349,6 +500,8 @@ final class MascotView: NSView {
     let compact: Bool
     var onTap: (() -> Void)?
     var onLongPress: (() -> Void)?
+    var onPoke: (() -> Void)?
+    var onSwipe: ((CGFloat) -> Void)?
     private var swallowTap = false
     /// Full bar only: show model / context / usage instead of the status text.
     var detailsUntil: Double = 0
@@ -367,6 +520,15 @@ final class MascotView: NSView {
         hold.allowedTouchTypes = .direct
         hold.minimumPressDuration = 0.45
         addGestureRecognizer(hold)
+        let pan = NSPanGestureRecognizer(target: self, action: #selector(panned(_:)))
+        pan.allowedTouchTypes = .direct
+        addGestureRecognizer(pan)
+    }
+
+    @objc private func panned(_ g: NSPanGestureRecognizer) {
+        guard g.state == .ended else { return }
+        let dx = g.translation(in: self).x
+        if abs(dx) > 12 { onSwipe?(dx > 0 ? 1 : -1) }
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -376,6 +538,7 @@ final class MascotView: NSView {
 
     @objc private func tapped() {
         if swallowTap { swallowTap = false; return }   // the finger-up that ended a long press
+        onPoke?()
         onTap?()
     }
 
@@ -471,6 +634,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         }
         fullView.onTap = { [weak self] in self?.model.activateFocusApp() }
         fullView.onLongPress = { [weak self] in self?.fullView.toggleDetails() }
+        fullView.onPoke = { [weak self] in self?.model.poke() }
+        fullView.onSwipe = { [weak self] d in self?.model.swipe(d) }
+        model.look = Look(color: BodyColor(rawValue: UserDefaults.standard.string(forKey: "bodyColor") ?? "") ?? .clay,
+                          outfit: Outfit(rawValue: UserDefaults.standard.string(forKey: "outfit") ?? "") ?? .auto)
+        Renderer.crisp = UserDefaults.standard.object(forKey: "crisp") as? Bool ?? true
 
         bar = NSTouchBar()
         bar.delegate = self
@@ -487,11 +655,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         model.onMoodChange = { [weak self] m in
             guard let self, !self.steppedAside else { return }
             if self.keepShowing || (self.autoShow && m != .idle) { self.showBar() }
+            if self.soundsOn, m == .done || m == .waiting { NSSound(named: m == .done ? "Glass" : "Funk")?.play() }
         }
         model.tick()
         showBar()
 
-        timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame() }
+        startTimer()
+    }
+
+    func startTimer() {
+        timer?.invalidate()
+        let fps: Double = smoothMotion ? 60 : 30
+        timer = Timer(timeInterval: 1.0 / fps, repeats: true) { [weak self] _ in self?.frame() }
         RunLoop.main.add(timer!, forMode: .common)
     }
 
@@ -522,7 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = Self.menuIcon()
+        statusItem.button?.image = Self.menuIcon(model.look)
         let menu = NSMenu()
         menu.delegate = self
         statusLine.isEnabled = false
@@ -539,22 +714,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         auto.state = autoShow ? .on : .off
         menu.addItem(.separator())
         let previewMenu = NSMenu()
-        let previews: [(String, Mood, Activity?)] = [
-            ("Idle", .idle, nil), ("Meditating (idle a while)", .idle, .meditate), ("-", .idle, nil),
-            ("Thinking (meditating)", .working, .think), ("Reading files", .working, .read),
-            ("Searching the code", .working, .search), ("Editing files", .working, .edit),
-            ("Running a command", .working, .bash), ("Browsing the web", .working, .web),
-            ("Running a subagent", .working, .agent), ("Building (other tools)", .working, .build), ("-", .idle, nil),
-            ("Needs you", .waiting, nil), ("Done + flag", .done, nil),
-        ]
-        for (title, m, a) in previews {
-            if title == "-" { previewMenu.addItem(.separator()); continue }
-            let it = previewMenu.addItem(withTitle: title, action: #selector(preview(_:)), keyEquivalent: "")
-            it.target = self
-            it.representedObject = m.rawValue + ":" + (a?.rawValue ?? "")
+        for (title, specs) in Self.previewGroups {
+            let sub = NSMenu()
+            for spec in specs {
+                let it = sub.addItem(withTitle: spec.title, action: #selector(preview(_:)), keyEquivalent: "")
+                it.target = self
+                it.representedObject = spec
+            }
+            previewMenu.setSubmenu(sub, for: previewMenu.addItem(withTitle: title, action: nil, keyEquivalent: ""))
         }
         let p = menu.addItem(withTitle: "Preview animation", action: nil, keyEquivalent: "")
         menu.setSubmenu(previewMenu, for: p)
+        setupLookMenu(menu)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Touchbar Claude", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
@@ -571,20 +742,150 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     @objc private func preview(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String else { return }
-        let parts = raw.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        guard let m = Mood(rawValue: parts[0]) else { return }
+        guard let spec = sender.representedObject as? PreviewSpec else { return }
         showBar()
-        model.startPreview(m, activity: parts.count > 1 ? Activity(rawValue: parts[1]) : nil)
+        model.startPreview(spec.mood, activity: spec.activity, tweak: spec.tweak)
     }
 
-    private static func menuIcon() -> NSImage {
+    static func menuIconFor(_ look: Look) -> NSImage { menuIcon(look) }
+
+    private static func menuIcon(_ look: Look = Look()) -> NSImage {
         let img = NSImage(size: NSSize(width: 26, height: 18), flipped: true) { r in
             guard let c = NSGraphicsContext.current?.cgContext else { return false }
-            Renderer.draw(c, bounds: r.insetBy(dx: 0, dy: 0), scene: Scene(mood: .idle, t: 0, title: "", subtitle: ""), compact: true)
+            var sc = Scene(mood: .idle, t: 0, title: "", subtitle: "")
+            sc.look = look
+            sc.look.outfit = .none
+            Renderer.draw(c, bounds: r.insetBy(dx: 0, dy: 0), scene: sc, compact: true)
             return true
         }
         return img
+    }
+}
+
+// MARK: - Previews, looks and sounds
+
+final class PreviewSpec: NSObject {
+    let title: String, mood: Mood, activity: Activity?, tweak: ((inout Scene, Double) -> Void)?
+    init(_ title: String, _ mood: Mood, _ activity: Activity? = nil, _ tweak: ((inout Scene, Double) -> Void)? = nil) {
+        self.title = title; self.mood = mood; self.activity = activity; self.tweak = tweak
+    }
+}
+
+extension AppDelegate {
+    var soundsOn: Bool {
+        get { UserDefaults.standard.bool(forKey: "sounds") }
+        set { UserDefaults.standard.set(newValue, forKey: "sounds") }
+    }
+
+    static let previewGroups: [(String, [PreviewSpec])] = [
+        ("Moods", [
+            PreviewSpec("Idle", .idle),
+            PreviewSpec("Meditating (idle 1 min)", .idle, .meditate),
+            PreviewSpec("Sleeping (at night)", .idle, .meditate) { s, _ in s.night = true },
+            PreviewSpec("Needs you", .waiting),
+            PreviewSpec("Needs you, 20 s later", .waiting) { s, _ in s.t += 20 },
+            PreviewSpec("Needs you, 1 min later", .waiting) { s, _ in s.t += 60; s.title = "Still need you" },
+            PreviewSpec("Done: quick task", .done) { s, _ in s.taskLength = 10 },
+            PreviewSpec("Done: normal task", .done) { s, _ in s.taskLength = 120 },
+            PreviewSpec("Done: marathon (10 min+)", .done) { s, _ in s.taskLength = 1200 },
+        ]),
+        ("Tools", [
+            PreviewSpec("Thinking", .working, .think),
+            PreviewSpec("Reading files", .working, .read),
+            PreviewSpec("Searching", .working, .search),
+            PreviewSpec("Editing files", .working, .edit),
+            PreviewSpec("Running a command", .working, .bash),
+            PreviewSpec("Long command", .working, .bash) { s, _ in s.longRun = true },
+            PreviewSpec("Browsing the web", .working, .web),
+            PreviewSpec("Subagent", .working, .agent),
+            PreviewSpec("Skill", .working, .skill),
+            PreviewSpec("Connector (MCP)", .working, .mcp),
+            PreviewSpec("Computer use", .working, .computer),
+            PreviewSpec("Mail and messages", .working, .mail),
+            PreviewSpec("Design and images", .working, .paint),
+            PreviewSpec("Data and charts", .working, .chart),
+            PreviewSpec("Planning", .working, .plan),
+            PreviewSpec("Building (other tools)", .working, .build),
+        ]),
+        ("Moments", [
+            PreviewSpec("Command failed", .working, .bash) { s, a in s.reaction = .fail; s.reactionAge = fmod(a, 3.2) },
+            PreviewSpec("Tests passed", .working, .bash) { s, a in s.reaction = .success; s.reactionAge = fmod(a, 3.2) },
+            PreviewSpec("Tired (5 min+ job)", .working, .edit) { s, a in s.workFor = 400 + a },
+            PreviewSpec("Coffee break (15 min+ job)", .working, .read) { s, a in s.workFor = 1000 + a },
+            PreviewSpec("Heavy backpack (context nearly full)", .working, .search) { s, _ in s.context = 0.93 },
+            PreviewSpec("Several sessions", .working, .build) { s, _ in s.others = [.working, .waiting, .done] },
+        ]),
+        ("Idle tricks", IdleVariant.allCases.map { v in
+            PreviewSpec(["Wave", "Stretch", "Yawn", "Juggle", "Chase a bug"][v.rawValue], .idle) { s, a in s.idleVariant = v; s.t = a }
+        }),
+        ("Model personalities", [Personality.haiku, .sonnet, .opus, .fable].map { p in
+            PreviewSpec(p.rawValue.capitalized, .idle) { s, _ in s.personality = p }
+        }),
+    ]
+
+    func setupLookMenu(_ menu: NSMenu) {
+        let look = NSMenu()
+        let colors = NSMenu()
+        for c in BodyColor.allCases {
+            let it = colors.addItem(withTitle: c.title, action: #selector(pickColor(_:)), keyEquivalent: "")
+            it.target = self; it.representedObject = c.rawValue
+            it.state = model.look.color == c ? .on : .off
+        }
+        look.setSubmenu(colors, for: look.addItem(withTitle: "Colour", action: nil, keyEquivalent: ""))
+        let outfits = NSMenu()
+        for o in Outfit.allCases {
+            let it = outfits.addItem(withTitle: o.title, action: #selector(pickOutfit(_:)), keyEquivalent: "")
+            it.target = self; it.representedObject = o.rawValue
+            it.state = model.look.outfit == o ? .on : .off
+        }
+        look.setSubmenu(outfits, for: look.addItem(withTitle: "Outfit", action: nil, keyEquivalent: ""))
+        look.addItem(.separator())
+        let crisp = look.addItem(withTitle: "Crisp pixels", action: #selector(toggleCrisp(_:)), keyEquivalent: "")
+        crisp.target = self; crisp.state = Renderer.crisp ? .on : .off
+        let smooth = look.addItem(withTitle: "Smooth motion (60 fps)", action: #selector(toggleSmooth(_:)), keyEquivalent: "")
+        smooth.target = self; smooth.state = smoothMotion ? .on : .off
+        let sounds = look.addItem(withTitle: "Play sounds", action: #selector(toggleSounds(_:)), keyEquivalent: "")
+        sounds.target = self; sounds.state = soundsOn ? .on : .off
+        let idx = menu.indexOfItem(withTitle: "Preview animation") + 1
+        menu.insertItem(withTitle: "Look and sound", action: nil, keyEquivalent: "", at: idx)
+        menu.setSubmenu(look, for: menu.item(at: idx)!)
+    }
+
+    @objc func pickColor(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let c = BodyColor(rawValue: raw) else { return }
+        model.look.color = c
+        UserDefaults.standard.set(raw, forKey: "bodyColor")
+        sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
+        statusItem.button?.image = Self.menuIconFor(model.look)
+    }
+
+    @objc func pickOutfit(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let o = Outfit(rawValue: raw) else { return }
+        model.look.outfit = o
+        UserDefaults.standard.set(raw, forKey: "outfit")
+        sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
+    }
+
+    @objc func toggleCrisp(_ sender: NSMenuItem) {
+        Renderer.crisp.toggle()
+        UserDefaults.standard.set(Renderer.crisp, forKey: "crisp")
+        sender.state = Renderer.crisp ? .on : .off
+    }
+
+    var smoothMotion: Bool {
+        get { UserDefaults.standard.object(forKey: "smoothMotion") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "smoothMotion") }
+    }
+
+    @objc func toggleSmooth(_ sender: NSMenuItem) {
+        smoothMotion.toggle()
+        sender.state = smoothMotion ? .on : .off
+        startTimer()
+    }
+
+    @objc func toggleSounds(_ sender: NSMenuItem) {
+        soundsOn.toggle()
+        sender.state = soundsOn ? .on : .off
     }
 }
 

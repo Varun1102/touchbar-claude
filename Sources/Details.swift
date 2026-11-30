@@ -9,6 +9,11 @@ struct SessionDetails: Equatable {
     var lastReply: Date?
     var project = ""
     var branch = ""
+    // Tool results, for the mascot's reactions (a failed command, passing tests).
+    var resultCount = 0
+    var lastResultError = false
+    var lastResultTest = false
+    var lastSkill = ""        // the skill most recently started
 
     var modelName: String { Self.prettyModel(model) }
 
@@ -35,7 +40,10 @@ final class TranscriptReader {
         var offset: UInt64 = 0
         var details = SessionDetails()
         var tail = Data()
+        var uses: [String: Bool] = [:]   // tool_use id -> is it a test run
     }
+    private static let testCommand = try! NSRegularExpression(pattern:
+        "(^|[\\s;&|(])((npm|pnpm|yarn|bun)( run)? test|pytest|jest|vitest|go test|cargo test|swift test|xcodebuild[^\\n]* test|rspec|phpunit|mix test|gradlew? test|mvn test|make test|ctest|tox)\\b")
     private var cache: [String: Cache] = [:]
     private let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -66,6 +74,28 @@ final class TranscriptReader {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
         if (obj["isSidechain"] as? Bool) == true { return }   // subagent traffic: not the main context
         if obj["subtype"] as? String == "compact_boundary" { c.details.contextTokens = 0 }   // unknown until the next reply
+        if obj["type"] as? String == "user", let msg = obj["message"] as? [String: Any],
+           let content = msg["content"] as? [[String: Any]] {
+            for b in content where b["type"] as? String == "tool_result" {
+                c.details.resultCount += 1
+                c.details.lastResultError = b["is_error"] as? Bool ?? false
+                c.details.lastResultTest = c.uses[b["tool_use_id"] as? String ?? ""] ?? false
+            }
+            return
+        }
+        if obj["type"] as? String == "assistant", let msg = obj["message"] as? [String: Any],
+           let content = msg["content"] as? [[String: Any]] {
+            if c.uses.count > 500 { c.uses.removeAll() }
+            for b in content where b["type"] as? String == "tool_use" {
+                let name = b["name"] as? String ?? "", input = b["input"] as? [String: Any] ?? [:]
+                var isTest = false
+                if name == "Bash", let cmd = input["command"] as? String {
+                    isTest = Self.testCommand.firstMatch(in: cmd, range: NSRange(cmd.startIndex..., in: cmd)) != nil
+                }
+                if name == "Skill" { c.details.lastSkill = input["skill"] as? String ?? "" }
+                c.uses[b["id"] as? String ?? ""] = isTest
+            }
+        }
         guard obj["type"] as? String == "assistant", let msg = obj["message"] as? [String: Any],
               let model = msg["model"] as? String, model != "<synthetic>" else { return }   // synthetic: error notices, not replies
         let u = msg["usage"] as? [String: Any] ?? [:]
