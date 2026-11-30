@@ -35,6 +35,84 @@ A little Claude guy on your MacBook Touch Bar that shows what Claude Code is doi
 <br>
 <br>
 
+## What's new in this fork ٩(◕‿◕)۶
+
+This fork adds a lot more life to the mascot. Everything below can be watched from the menu bar icon → **Preview animation**.
+
+### It shows what Claude is doing
+
+While Claude works, the animation follows the tool it's using:
+
+| Claude is… | The mascot… |
+|---|---|
+| Thinking (just after your prompt) | Meditates: sits cross-legged with closed eyes and floats while sparkles drift up |
+| Reading files | Holds an open book; its eyes follow the lines and a page turns |
+| Searching (Grep, Glob) | Sweeps a magnifying glass up and down |
+| Editing files | Writes lines on a sheet of paper; the pencil follows each line |
+| Running a command | Types on a keyboard while a terminal fills with commands and output |
+| Browsing the web | Holds up a spinning pixel globe with a tiny satellite |
+| Running a subagent | A mini Claude pops up and hammers away while the big one cheers it on |
+| Using a skill | Reads a glowing purple spellbook (the subtitle names the skill) |
+| Planning | Ticks boxes on a clipboard |
+| Using your computer | A big cursor glides between buttons and clicks them |
+| Using a connector (MCP) | Picked by the connector's name: mail and Slack send a flying envelope, Figma and images paint on an easel, sheets and data grow a bar chart, calendars and issues tick a checklist, docs and Drive read a book. Anything else plugs a cable into a socket with data pulsing along it |
+| Anything else | The original hammer and brick wall |
+
+Each animation stays on for at least 2 seconds so quick tool changes don't flicker, and it blends smoothly into the next one.
+
+### It has a personality for each model
+
+It reads the model from your session and dresses up to match:
+
+| Model | Looks | Behaves |
+|---|---|---|
+| Haiku | Leaf sprout | Quick and zippy, double blinks |
+| Sonnet | Poet's beret | Balanced |
+| Opus | Crown and a flowing cape | Calm and deliberate |
+| Fable | Wizard hat with a star | Sparkles twinkle around it |
+
+### It reacts to what happens
+
+- **A tool fails:** facepalm and a little rain cloud.
+- **Tests pass:** a fist pump and a green check mark.
+- **A command runs a long time:** taps its foot, with an hourglass.
+- **It needs you:** shrugs at first, waves for help after 20 seconds, then holds up a "!" sign after a minute.
+- **Done:** a quick task gets a wink and a thumbs-up, a normal one gets confetti and a flag, and a task over 10 minutes gets fireworks.
+- **Long jobs:** sweat drops after 5 minutes, coffee sips after 15.
+- **Context filling up:** a backpack that grows with the context window, with a little stagger when it's nearly full.
+
+### It lives its own life while you're away
+
+- **Idle tricks** between walks: waves, stretches, yawns, juggles, or chases a ladybug.
+- **Meditates** after a minute with no prompt.
+- **Sleeps at night** (11pm to 6am) with a nightcap, floating Z's, a moon and stars.
+
+### You can play with it
+
+| Do this on the Touch Bar | It… |
+|---|---|
+| Tap | Hops (and jumps back to your Claude session) |
+| Double tap | Does a flip |
+| Tap four times quickly | Gets dizzy, with stars circling its head |
+| Swipe left or right | Runs that way and back |
+| Hold | Shows the session details |
+
+### More than one session
+
+When several Claude sessions are open, each extra one appears as a mini mascot at the right end of the bar, showing whether it's working, waiting or done.
+
+### Look and sound
+
+Menu bar icon → **Look and sound**:
+
+- **Colour:** Clay, Ocean, Forest, Grape, Rose, Gold or Snow.
+- **Outfit:** match the model (default), party hat, glasses, scarf, headphones, or nothing.
+- **Crisp pixels:** sharp pixel edges (on by default).
+- **Smooth motion (60 fps):** on by default. At 60 fps the app uses about twice the CPU of 30 fps (roughly 20% vs 10% on an Intel MacBook Pro), so turn it off to save battery.
+- **Play sounds:** a chime when Claude is done and an alert when it needs you (off by default).
+
+<br>
+
 ## Tap and hold (｡- .•)
 
 - **Tap** the mascot to jump back to your Claude session.
@@ -80,10 +158,11 @@ If you use your own status line, see [Already have a status line?](#already-have
 
 ## Install („• ֊ •„)
 
-Open Terminal and go to the project folder:
+Open Terminal and get the code (or use a folder you already have):
 
 ```bash
-cd path/to/touchbar-claude
+git clone https://github.com/Varun1102/touchbar-claude.git
+cd touchbar-claude
 ```
 
 Run the installer. It builds the app, sets up the Claude Code hooks and starts it:
@@ -121,8 +200,13 @@ You only need to install once. After that:
 
 - **Start it** (for example after restarting your Mac): `open "build/Touchbar Claude.app"`
 - **After changing the code:** `./build.sh`, then quit Touchbar Claude from its menu bar icon and open it again
-- **Preview an animation:** menu bar icon → Preview animation
+- **Preview an animation:** menu bar icon → Preview animation (grouped into Moods, Tools, Moments, Idle tricks and Model personalities)
+- **Change its look or sounds:** menu bar icon → Look and sound
 - **Stop it:** menu bar icon → Quit Touchbar Claude
+
+### Changing the animations
+
+The mascot is drawn in code from rectangles, frame by frame. The original animations are near the top of `Sources/Mascot.swift`, and everything this fork adds is at the end of it, under "Living Claude". Which tool gets which animation is decided by `activity(for:)` in `Sources/main.swift`, and timings like `meditateAfter` and `minActivityHold` are next to it.
 
 <br>
 
@@ -147,6 +231,16 @@ Then run the installer again. It rebuilds the app, refreshes the Claude Code hoo
 
 If you set it up to start at login, use `./install.sh --login` instead.
 
+To also bring in changes from the original project ([nokzon/touchbar-claude](https://github.com/nokzon/touchbar-claude)), add it once as `upstream`, then pull from it whenever you like:
+
+```bash
+git remote add upstream https://github.com/nokzon/touchbar-claude.git
+```
+
+```bash
+git pull upstream main
+```
+
 To hear about new versions, click **Watch → Custom → Releases** at the top of the GitHub page.
 
 <br>
@@ -161,7 +255,7 @@ To hear about new versions, click **Watch → Custom → Releases** at the top o
 
 ## License
 
-Made by [Janelle Tan](https://github.com/nokzon). Released under the [MIT License](LICENSE).
+Made by [Janelle Tan](https://github.com/nokzon). Released under the [MIT License](LICENSE). This fork's extra animations build on her work.
 
 If you share or build on this, please keep the copyright notice and link back here.
 
