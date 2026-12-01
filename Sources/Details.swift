@@ -69,6 +69,8 @@ final class TranscriptReader {
     }
     private static let testCommand = try! NSRegularExpression(pattern:
         "(^|[\\s;&|(])((npm|pnpm|yarn|bun)( run)? test|pytest|jest|vitest|go test|cargo test|swift test|xcodebuild[^\\n]* test|rspec|phpunit|mix test|gradlew? test|mvn test|make test|ctest|tox)\\b")
+    private static let finishedTask = try! NSRegularExpression(pattern:
+        "<tool-use-id>([^<]+)</tool-use-id>[\\s\\S]*?<status>\\w+</status>")
     private var cache: [String: Cache] = [:]
     private let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -144,6 +146,15 @@ final class TranscriptReader {
 
     private func apply(_ line: Data, to c: inout Cache) {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        // A background subagent finished. Claude Code reports it with a task notification, which can
+        // appear in several kinds of transcript records, so look for it in the raw line.
+        if !c.agents.isEmpty, var raw = String(data: line, encoding: .utf8), raw.contains("tool-use-id") {
+            raw = raw.replacingOccurrences(of: "\\u003c", with: "<").replacingOccurrences(of: "\\u003e", with: ">")
+            for m in Self.finishedTask.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)) {
+                if let r = Range(m.range(at: 1), in: raw) { c.agents.remove(String(raw[r])) }
+            }
+            c.details.runningAgents = c.agents.count
+        }
         if (obj["isSidechain"] as? Bool) == true { return }   // subagent traffic: not the main context
         if obj["subtype"] as? String == "compact_boundary" {   // context unknown until the next reply
             c.details.contextTokens = 0
@@ -151,8 +162,9 @@ final class TranscriptReader {
         }
         if obj["type"] as? String == "user", let msg = obj["message"] as? [String: Any] {
             let content = msg["content"] as? [[String: Any]] ?? []
-            let isPrompt = msg["content"] is String
-                || (!content.isEmpty && !content.contains { $0["type"] as? String == "tool_result" })
+            let text = msg["content"] as? String ?? content.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            let isPrompt = !text.contains("<task-notification>") && (msg["content"] is String
+                || (!content.isEmpty && !content.contains { $0["type"] as? String == "tool_result" }))
             if isPrompt && obj["isMeta"] as? Bool != true {     // you typed something: a new task starts
                 c.details.filesEdited = 0; c.details.commandsRun = 0; c.details.filesRead = 0
                 c.edited.removeAll()
@@ -164,7 +176,11 @@ final class TranscriptReader {
                 c.details.resultCount += 1
                 c.details.lastResultError = failed
                 c.details.lastResultTest = test
-                c.agents.remove(id)
+                // A background subagent answers at once ("Async agent launched") and keeps running
+                // until its task notification; any other subagent is done when its result arrives.
+                let resultText = (b["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined()
+                    ?? b["content"] as? String ?? ""
+                if !resultText.hasPrefix("Async agent launched") { c.agents.remove(id) }
                 c.details.runningAgents = c.agents.count
                 if let i = c.details.trail.lastIndex(where: { $0.id == id }) { c.details.trail[i].failed = failed }
                 c.details.failStreak = failed ? c.details.failStreak + 1 : 0

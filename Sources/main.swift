@@ -85,7 +85,9 @@ final class StatusModel {
     private var pendingBefore: Scene?
     static let blendTime = 0.3
     /// Other sessions, for the full bar's session chips.
-    private(set) var otherSessions: [(id: String, mood: Mood, project: String)] = []
+    private(set) var otherSessions: [(id: String, mood: Mood, project: String, agents: Int)] = []
+    /// Running subagents per session, from each session's transcript.
+    private(set) var agentCounts: [String: Int] = [:]
     /// A permission prompt waiting for an answer on the Touch Bar (see hooks/claudebar-permission.sh).
     private(set) var approval: Approval?
     var approvalsOn = false
@@ -230,6 +232,15 @@ final class StatusModel {
 
     private func refreshLife(_ now: Double) {
         let wall = Date().timeIntervalSince1970
+        var counts: [String: Int] = [:]
+        for s in sessions where s.state != "idle" && wall - s.updated < Self.staleWorking {
+            let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(s.id)")
+            if let path = (try? String(contentsOf: meta, encoding: .utf8))?.components(separatedBy: "\n").first, !path.isEmpty,
+               let d = reader.details(transcript: path), d.runningAgents > 0 {
+                counts[s.id] = d.runningAgents
+            }
+        }
+        agentCounts = counts
         let (d, l) = detailInfo()
         if let d, !d.model.isEmpty { personality = Personality.from(model: d.model) }
         if let d, d.contextTokens > 0 {
@@ -275,7 +286,7 @@ final class StatusModel {
             }
         }.sorted { $0.0 > $1.0 }.prefix(3)
         others = rest.map { $0.1 }
-        otherSessions = rest.map { (id: $0.2, mood: $0.1, project: Self.projectName(sid: $0.2)) }
+        otherSessions = rest.map { (id: $0.2, mood: $0.1, project: Self.projectName(sid: $0.2), agents: agentCounts[$0.2] ?? 0) }
     }
 
     private func updateActivity(_ now: Double) {
@@ -406,7 +417,13 @@ final class StatusModel {
         let group: [Session]
         switch mood {
         case .waiting: group = waiting
-        case .working: group = working
+        case .working:
+            // Several sessions working: follow the one running subagents (the big job), else the
+            // task you started most recently. Both stay put, so the bar doesn't flick between them.
+            return working.max { a, b in
+                let (x, y) = ((agentCounts[a.id] ?? 0) > 0, (agentCounts[b.id] ?? 0) > 0)
+                return x != y ? !x : a.workStart < b.workStart
+            }
         case .done: group = done
         case .idle: group = sessions
         }

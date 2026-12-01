@@ -201,18 +201,44 @@ extension Renderer {
     }
 
     /// One mini Claude per running subagent, lined up at the far end of the stage.
+    /// One mini Claude per running subagent, lined up at the far end of the stage. Up to 8 fit;
+    /// beyond that a "+N" shows how many more are working.
     static func drawBuddies(_ c: CGContext, _ sc: Scene) {
-        let n = min(4, max(sc.agents, sc.activity == .agent ? 1 : 0))
+        let total = max(sc.agents, sc.activity == .agent ? 1 : 0)
+        let n = min(8, total)
+        guard n > 0 else { return }
+        let room = sc.stageUnits - 300                         // from past the mascot's props to the end
+        let gap = min(58, room / CGFloat(n))
         for i in 0..<n {
-            let s = CGFloat(0.42 * backOut(seg(sc.at - Double(i) * 0.15, 0, 0.4)))
+            let s = CGFloat(0.42 * backOut(seg(sc.at - Double(i) * 0.12, 0, 0.4)))
             guard s > 0.01 else { continue }
             c.saveGState()
-            c.translateBy(x: sc.stageUnits - 64 - CGFloat(i) * 58, y: G.ground * (1 - s))
+            c.translateBy(x: sc.stageUnits - 64 - CGFloat(i) * gap, y: G.ground * (1 - s))
             c.scaleBy(x: s, y: s)
             drawMascot(c, workingPose(sc.t + Double(i) * 0.23), prop: drawHammer)
             c.restoreGState()
         }
+        if total > n {                                         // "+3" in small pixel digits
+            let label = "+\(total - n)"
+            var x = sc.stageUnits - 64 - CGFloat(n - 1) * gap - 26
+            c.setFillColor(C.paper)
+            for ch in label {
+                for (r, row) in (Self.digits[ch] ?? []).enumerated() {
+                    for (col, px) in row.enumerated() where px == "#" {
+                        c.fill(CGRect(x: x + CGFloat(col) * 2.5, y: G.ground - 22 + CGFloat(r) * 2.5, width: 2.5, height: 2.5))
+                    }
+                }
+                x += 10
+            }
+        }
     }
+
+    static let digits: [Character: [String]] = [
+        "+": ["...", ".#.", "###", ".#.", "..."], "0": ["###", "#.#", "#.#", "#.#", "###"], "1": [".#.", "##.", ".#.", ".#.", "###"],
+        "2": ["###", "..#", "###", "#..", "###"], "3": ["###", "..#", ".##", "..#", "###"], "4": ["#.#", "#.#", "###", "..#", "..#"],
+        "5": ["###", "#..", "###", "..#", "###"], "6": ["###", "#..", "###", "#.#", "###"], "7": ["###", "..#", ".#.", ".#.", ".#."],
+        "8": ["###", "#.#", "###", "#.#", "###"], "9": ["###", "#.#", "###", "..#", "###"],
+    ]
 
     static func drawIdle(_ c: CGContext, _ sc: Scene, compact: Bool) {
         if sc.night { drawNightSky(c, sc.t, compact: compact) }

@@ -63,7 +63,7 @@ struct BarLayout {
     var trail: CGRect?
     var always: CGRect?
     var gauges: CGRect?
-    var chips: [(rect: CGRect, id: String, mood: Mood, project: String)] = []
+    var chips: [(rect: CGRect, id: String, mood: Mood, project: String, agents: Int)] = []
     var open: CGRect?, details: CGRect?, hide: CGRect?
     var deny: CGRect?, allow: CGRect?
 }
@@ -93,7 +93,7 @@ extension MascotView {
             } else {
                 let chipW: CGFloat = 104
                 for s in model.otherSessions.prefix(3).reversed() {
-                    l.chips.insert((box(right - chipW, chipW), s.id, s.mood, s.project), at: 0)
+                    l.chips.insert((box(right - chipW, chipW), s.id, s.mood, s.project, s.agents), at: 0)
                     right -= chipW + 6
                 }
                 if !l.chips.isEmpty { right -= 10 }
@@ -141,7 +141,7 @@ extension MascotView {
             }
         }
         if let tr = l.trail, dirty.intersects(tr) { drawTrail(c, tr, sc.trail) }
-        for chip in l.chips where dirty.intersects(chip.rect) { drawChip(c, chip.rect, mood: chip.mood, project: chip.project, t: sc.t) }
+        for chip in l.chips where dirty.intersects(chip.rect) { drawChip(c, chip.rect, mood: chip.mood, project: chip.project, agents: chip.agents, t: sc.t) }
         if let r = l.open { drawButton(c, r, symbol: "arrow.up.forward.app") }
         if let r = l.details { drawButton(c, r, symbol: showingDetails ? "info.circle.fill" : "info.circle") }
         if let r = l.hide { drawButton(c, r, symbol: "chevron.right.2") }
@@ -266,13 +266,13 @@ extension MascotView {
         return img
     }
 
-    private func drawChip(_ c: CGContext, _ r: CGRect, mood: Mood, project: String, t: Double) {
+    private func drawChip(_ c: CGContext, _ r: CGRect, mood: Mood, project: String, agents: Int, t: Double) {
         NSColor(white: 1, alpha: 0.10).setFill()
         NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6).fill()
         Renderer.drawMini(c, mood: mood, t: t, in: CGRect(x: r.minX + 4, y: r.minY + 2, width: 28, height: r.height - 3))
         let state: (String, NSColor) = {
             switch mood {
-            case .working: return ("Working", NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1))
+            case .working: return (agents > 0 ? "\(agents) subagent\(agents == 1 ? "" : "s")" : "Working", NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1))
             case .waiting: return ("Needs you", NSColor(srgbRed: 0.95, green: 0.76, blue: 0.31, alpha: 1))
             case .done: return ("Done", NSColor(srgbRed: 0.55, green: 0.82, blue: 0.49, alpha: 1))
             case .idle: return ("Idle", NSColor(white: 1, alpha: 0.5))

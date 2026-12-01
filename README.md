@@ -111,7 +111,7 @@ With **Use the whole Touch Bar** on (Settings…, on by default), Touchbar Claud
 
 | Stage | Status | Activity trail | Live gauges | Session chips | Buttons |
 |---|---|---|---|---|---|
-| The mascot with room to move: it walks a path of flags, one per plan step, and one mini Claude appears per running subagent. A ground line, plus a sun or moon by time of day | What Claude is doing, on which file or command, the plan step and the time | An icon for each of the latest tool calls, failures in red | Model, a context gauge against the model's real window (1M for Opus and Fable), and plan usage (in Terminal) | One chip per other session: tap to jump to it | **Open** the session, show **Details**, **Hide** the bar to get the Control Strip back |
+| The mascot with room to move: it walks a path of flags, one per plan step, and one mini Claude appears per running subagent, background ones included (up to 8, then a "+N"). A ground line, plus a sun or moon by time of day | What Claude is doing, on which file or command, the plan step and the time | An icon for each of the latest tool calls, failures in red | Model, a context gauge against the model's real window (1M for Opus and Fable), and plan usage (in Terminal) | One chip per other session, with its subagent count: tap to jump to it | **Open** the session, show **Details**, **Hide** the bar to get the Control Strip back |
 
 Tapping the Touch Bar icon in the Control Strip brings it back after you hide it. Turn the setting off to keep macOS's Control Strip (brightness, volume) visible all the time.
 

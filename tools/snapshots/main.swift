@@ -34,6 +34,7 @@ let allCases: [Case] = [
     ("colors", [0, 1, 2, 3], mk(.idle) { s in s.look.color = [BodyColor.ocean, .forest, .grape, .snow][Int(s.t)] }),
     ("wide: plan 2/5", T, mk(.working, .edit) { $0.stageUnits = 720; $0.planDone = 2; $0.planTotal = 5 }),
     ("wide: subagents", T, mk(.working, .agent) { $0.stageUnits = 720; $0.agents = 3 }),
+    ("wide: 11 subagents", T, mk(.working, .read) { $0.stageUnits = 662; $0.agents = 11 }),
     ("wide: idle walk", [2, 5, 6, 9], mk(.idle) { $0.stageUnits = 720 }),
     ("compaction", [0.2, 0.6, 1.0, 1.4], mk(.working, .read) { $0.reaction = .compact; $0.reactionAge = $0.t; $0.context = 0.6 }),
     ("fail streak", [0.3, 0.8, 1.2, 1.7], mk(.working, .bash) { $0.reaction = .fail; $0.reactionAge = $0.t; $0.failStreak = 3 }),
