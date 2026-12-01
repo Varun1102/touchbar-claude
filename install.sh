@@ -57,7 +57,10 @@ wanted = [
 hooks = s.setdefault("hooks", {})
 for ev, matcher, st in wanted:
     groups = [g for g in hooks.get(ev, []) if not any("claudebar-hook" in h.get("command", "") for h in g.get("hooks", []))]
-    g = {"hooks": [{"type": "command", "command": cmd(st), "timeout": 5}]}
+    h = {"type": "command", "command": cmd(st), "timeout": 5}
+    # Tool calls are frequent: record them in the background so Claude never waits on us.
+    if ev in ("PreToolUse", "PostToolUse"): h["async"] = True
+    g = {"hooks": [h]}
     if matcher: g = {"matcher": matcher, **g}
     groups.append(g)
     hooks[ev] = groups
@@ -83,6 +86,7 @@ if [ "$1" = "--login" ]; then
   <key>Label</key><string>com.touchbarclaude.app</string>
   <key>ProgramArguments</key><array><string>$(pwd)/build/Touchbar Claude.app/Contents/MacOS/TouchbarClaude</string></array>
   <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict></plist>
 PLIST
   launchctl unload "$AGENT" 2>/dev/null || true
@@ -90,7 +94,12 @@ PLIST
   echo "Touchbar Claude will start at login."
 fi
 
-pkill -x TouchbarClaude 2>/dev/null || true
-sleep 0.5
-open "build/Touchbar Claude.app"
+if [ -f "$AGENT" ]; then
+  # The login item keeps it running (and restarts it after a crash): restart it through launchd.
+  launchctl kickstart -k "gui/$(id -u)/com.touchbarclaude.app" 2>/dev/null || { pkill -x TouchbarClaude 2>/dev/null; sleep 0.5; open "build/Touchbar Claude.app"; }
+else
+  pkill -x TouchbarClaude 2>/dev/null || true
+  sleep 0.5
+  open "build/Touchbar Claude.app"
+fi
 echo "Touchbar Claude is running. Look at your Touch Bar."

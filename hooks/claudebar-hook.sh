@@ -6,14 +6,27 @@
 
 state="$1"
 dir="$HOME/.claude/claudebar/sessions"
-mkdir -p "$dir" 2>/dev/null
+[ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null
+now=$(date +%s)
 
 input=$(cat)
-field() { printf '%s' "$input" | plutil -extract "$1" raw -o - - 2>/dev/null || true; }
+# This runs on every tool call, so fields are read with shell string operations (no extra
+# processes). Values with escapes fall back to plutil, which parses JSON properly.
+field() {
+  v=""
+  case "$input" in
+    *"\"$1\":\""*) v=${input#*\"$1\":\"} ;;
+    *"\"$1\": \""*) v=${input#*\"$1\": \"} ;;
+    *) return 0 ;;
+  esac
+  v=${v%%\"*}
+  case "$v" in
+    *\\*) v=$(printf '%s' "$input" | plutil -extract "$1" raw -o - - 2>/dev/null) || v="" ;;
+  esac
+  printf '%s' "$v"
+}
 sid=$(field session_id)
-case "$sid" in *"Could not extract"*) sid="" ;; esac
 tool=$(field tool_name)
-case "$tool" in *"Could not extract"*) tool="" ;; esac
 tool=$(printf '%s' "$tool" | tr -cd 'A-Za-z0-9_.-')
 [ -z "$sid" ] && sid=default
 sid=$(printf '%s' "$sid" | tr -cd 'A-Za-z0-9_-')
@@ -21,9 +34,17 @@ f="$dir/$sid"
 
 # Remember where this session's transcript lives (the app reads model + token usage from it).
 meta="$HOME/.claude/claudebar/meta"
-transcript=$(field transcript_path); case "$transcript" in *"Could not extract"*) transcript="" ;; esac
-cwd=$(field cwd); case "$cwd" in *"Could not extract"*) cwd="" ;; esac
-if [ -n "$transcript" ] && [ "$state" != "end" ]; then
+transcript=$(field transcript_path)
+cwd=$(field cwd)
+# The session's details hardly change: refresh them when new, when the transcript or folder
+# changes, or once a minute (for the git branch), not on every tool call.
+fresh=""
+if [ -f "$meta/$sid" ]; then
+  { read -r mt; read -r mc; } < "$meta/$sid"
+  age=$(( now - $(stat -f %m "$meta/$sid" 2>/dev/null || echo 0) ))
+  [ "$mt" = "$transcript" ] && [ "$mc" = "$cwd" ] && [ "$age" -lt 60 ] && fresh=1
+fi
+if [ -n "$transcript" ] && [ "$state" != "end" ] && [ -z "$fresh" ]; then
   mkdir -p "$meta" 2>/dev/null
   # Lines 3-4: the app hosting this session (so tapping the bar can bring it forward).
   # Worked out once per session: bundle id the app passed down, and our ancestor pids.
@@ -60,7 +81,6 @@ if [ "$state" = "end" ]; then
   exit 0
 fi
 
-now=$(date +%s)
 pstate=""; psince=$now; pwork=$now
 if [ -f "$f" ]; then
   read -r pstate psince pwork _rest < "$f"

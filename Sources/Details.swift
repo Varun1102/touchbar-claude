@@ -19,6 +19,7 @@ struct SessionDetails: Equatable {
     var lastToolDetail = ""   // e.g. "FullBar.swift", "npm test", "github.com"
     var planDone = 0, planTotal = 0
     var runningAgents = 0
+    var agents: [AgentInfo] = []   // running subagents, oldest first
     var compactions = 0
     var trail: [TrailItem] = []          // the latest tool calls, oldest first
     var failStreak = 0, testStreak = 0
@@ -50,9 +51,12 @@ struct SessionDetails: Equatable {
     }
 }
 
+struct AgentInfo: Equatable { let id: String; let task: String }
+
 struct TrailItem: Equatable {
     let id: String
     let tool: String
+    var detail = ""
     var failed = false
 }
 
@@ -64,6 +68,7 @@ final class TranscriptReader {
         var tail = Data()
         var uses: [String: Bool] = [:]   // tool_use id -> is it a test run
         var agents: Set<String> = []      // subagent tool_use ids still running
+        var agentOrder: [AgentInfo] = []
         var edited: Set<String> = []      // files edited since the latest prompt
         var plan: [String] = []           // plan step statuses
     }
@@ -71,6 +76,7 @@ final class TranscriptReader {
         "(^|[\\s;&|(])((npm|pnpm|yarn|bun)( run)? test|pytest|jest|vitest|go test|cargo test|swift test|xcodebuild[^\\n]* test|rspec|phpunit|mix test|gradlew? test|mvn test|make test|ctest|tox)\\b")
     private static let finishedTask = try! NSRegularExpression(pattern:
         "<tool-use-id>([^<]+)</tool-use-id>[\\s\\S]*?<status>\\w+</status>")
+    static let firstReadLimit: UInt64 = 4 << 20
     private var cache: [String: Cache] = [:]
     private let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -85,16 +91,30 @@ final class TranscriptReader {
         var c = cache[path] ?? Cache()
         let size = (try? fh.seekToEnd()) ?? 0
         if size < c.offset { c = Cache() }   // file was rewritten
+        // Transcripts can reach hundreds of MB. The first time, only the latest few MB are read
+        // (what the bar needs is recent), starting at the next whole line.
+        var skipPartial = false
+        if c.offset == 0 && size > Self.firstReadLimit {
+            c.offset = size - Self.firstReadLimit
+            skipPartial = true
+        }
         if size > c.offset {
             try? fh.seek(toOffset: c.offset)
-            let new = fh.readDataToEndOfFile()
+            let new = fh.readData(ofLength: Int(min(size - c.offset, Self.firstReadLimit)))
             c.offset += UInt64(new.count)
             var lines = (c.tail + new).split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
+            if skipPartial && !lines.isEmpty { lines.removeFirst() }
             c.tail = Data(lines.removeLast())   // keep any half-written last line for next time
             for line in lines where !line.isEmpty { apply(Data(line), to: &c) }
         }
         cache[path] = c
         return c.details
+    }
+
+    private func publishAgents(_ c: inout Cache) {
+        c.agentOrder.removeAll { !c.agents.contains($0.id) }
+        c.details.agents = c.agentOrder
+        c.details.runningAgents = c.agents.count
     }
 
     /// Records a tool call: what it touches, task counters, plan progress, subagents and the trail.
@@ -117,7 +137,9 @@ final class TranscriptReader {
         case "Task", "Agent":
             detail = input["description"] as? String ?? ""
             c.agents.insert(id)
+            c.agentOrder.append(AgentInfo(id: id, task: input["description"] as? String ?? "Subagent"))
             d.runningAgents = c.agents.count
+            d.agents = c.agentOrder
         case "TodoWrite":
             let todos = input["todos"] as? [[String: Any]] ?? []
             c.plan = todos.map { $0["status"] as? String ?? "" }
@@ -139,7 +161,7 @@ final class TranscriptReader {
         d.planDone = c.plan.filter { $0 == "completed" }.count
         d.lastToolName = name
         d.lastToolDetail = String(detail.prefix(60))
-        d.trail.append(TrailItem(id: id, tool: name))
+        d.trail.append(TrailItem(id: id, tool: name, detail: String(detail.prefix(60))))
         if d.trail.count > 16 { d.trail.removeFirst(d.trail.count - 16) }
         c.details = d
     }
@@ -150,10 +172,11 @@ final class TranscriptReader {
         // appear in several kinds of transcript records, so look for it in the raw line.
         if !c.agents.isEmpty, var raw = String(data: line, encoding: .utf8), raw.contains("tool-use-id") {
             raw = raw.replacingOccurrences(of: "\\u003c", with: "<").replacingOccurrences(of: "\\u003e", with: ">")
+                .replacingOccurrences(of: "\\/", with: "/")      // some JSON writers escape slashes
             for m in Self.finishedTask.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)) {
                 if let r = Range(m.range(at: 1), in: raw) { c.agents.remove(String(raw[r])) }
             }
-            c.details.runningAgents = c.agents.count
+            publishAgents(&c)
         }
         if (obj["isSidechain"] as? Bool) == true { return }   // subagent traffic: not the main context
         if obj["subtype"] as? String == "compact_boundary" {   // context unknown until the next reply
@@ -181,7 +204,7 @@ final class TranscriptReader {
                 let resultText = (b["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined()
                     ?? b["content"] as? String ?? ""
                 if !resultText.hasPrefix("Async agent launched") { c.agents.remove(id) }
-                c.details.runningAgents = c.agents.count
+                publishAgents(&c)
                 if let i = c.details.trail.lastIndex(where: { $0.id == id }) { c.details.trail[i].failed = failed }
                 c.details.failStreak = failed ? c.details.failStreak + 1 : 0
                 if test { c.details.testStreak = failed ? 0 : c.details.testStreak + 1 }

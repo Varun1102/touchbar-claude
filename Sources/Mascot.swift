@@ -53,7 +53,9 @@ struct Scene {
     var idleVariant: IdleVariant?    // preview: force an idle trick
     var planDone = 0, planTotal = 0  // the task's plan, if Claude keeps one
     var agents = 0                   // subagents running
-    var trail: [(Activity, Bool)] = []   // recent tool calls (kind, failed), oldest first
+    var trail: [(Activity, Bool, String)] = []   // recent tool calls (kind, failed, what), oldest first
+    var agentActs: [Activity] = []   // what each running subagent is doing
+    var leaving: [Double] = []       // seconds since each finished subagent's buddy started waving
     var failStreak = 0, testStreak = 0
     var stageUnits: CGFloat = 206    // how wide the mascot's stage is, in mascot units
     var hour = 12

@@ -97,6 +97,19 @@ final class StatusModel {
     /// Swipe the status text to follow one session; nil follows whichever needs attention.
     private(set) var pinnedSid: String?
     var stageUnits: CGFloat = 206          // the mascot's stage width (wider on the full bar)
+    /// What each running subagent of the focus session is doing, and the ones just finished.
+    private(set) var agentActs: [Activity] = []
+    private(set) var agentTasks: [String] = []
+    private var leaving: [Double] = []                    // when each finished buddy started waving
+    private var prevAgents: (sid: String?, ids: [String]) = (nil, [])
+    private var agentFiles: [String: URL] = [:]           // subagent tool_use id -> its transcript
+    private var agentFilesChecked = 0.0
+    private var agentActCache: [String: (Date, Activity)] = [:]
+    /// A short message in place of the subtitle (tapping a buddy or a trail icon).
+    private var toastText = "", toastUntil = 0.0
+    /// All permission prompts waiting on the Touch Bar, and which one is shown.
+    private(set) var approvals: [Approval] = []
+    private var approvalIndex = 0
 
     func tick() {
         let now = CACurrentMediaTime()
@@ -153,7 +166,7 @@ final class StatusModel {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         try? "\(Date().timeIntervalSince1970)".write(to: dir.appendingPathComponent("enabled"), atomically: true, encoding: .utf8)
         try? "\(Self.approvalWait)".write(to: dir.appendingPathComponent("wait"), atomically: true, encoding: .utf8)
-        var best: (Date, Approval)?
+        var found: [(Date, Approval)] = []
         for f in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where f.hasPrefix("request-") && !f.hasSuffix(".tmp") {
             let id = String(f.dropFirst(8))
             let url = dir.appendingPathComponent(f)
@@ -170,14 +183,25 @@ final class StatusModel {
             }
             let rulesJSON = rules.isEmpty ? nil : (try? JSONSerialization.data(withJSONObject: rules)).flatMap { String(data: $0, encoding: .utf8) }
             let a = Approval(id: id, sid: l[0], tool: l.count > 1 ? l[1] : "", summary: l.count > 2 ? l[2] : "", alwaysRules: rulesJSON)
-            if best == nil || d > best!.0 { best = (d, a) }
+            found.append((d, a))
         }
-        approval = best?.1
+        approvals = found.sorted { $0.0 < $1.0 }.map { $0.1 }
+        approvalIndex = min(approvalIndex, max(0, approvals.count - 1))
+        approval = approvals.isEmpty ? nil : approvals[approvalIndex]
         if answered.count > 50 { answered.removeAll() }
     }
 
     /// Answers the prompt on screen; the waiting hook picks it up within a fifth of a second.
     /// Allow, and add Claude Code's suggested allow rule so it doesn't ask again for this.
+    /// Swipe the status text while several prompts wait: show the next one.
+    func nextApproval(_ dir: Int) {
+        guard approvals.count > 1 else { return }
+        approvalIndex = (approvalIndex + dir + approvals.count) % approvals.count
+        approval = approvals[approvalIndex]
+    }
+
+    func toast(_ text: String) { toastText = text; toastUntil = CACurrentMediaTime() + 4 }
+
     func answerAlways() {
         guard let a = approval, let rules = a.alwaysRules else { return }
         try? "always\n\(rules)".write(to: Self.approvalsDir.appendingPathComponent("answer-\(a.id)"), atomically: true, encoding: .utf8)
@@ -196,12 +220,73 @@ final class StatusModel {
     func frameInterval(smooth: Bool) -> Double {
         let now = CACurrentMediaTime()
         let fast = smooth ? 1.0 / 60 : 1.0 / 30
-        if preview != nil || approval != nil || now - blendStart < 0.5 || now - gestureStart < 3 || now - reactionStart < 2.5 { return fast }
+        if preview != nil || approval != nil || now - gestureStart < 3 { return fast }
+        // Nobody at the keyboard or trackpad for a minute: macOS has dimmed the Touch Bar, so
+        // there's little point animating smoothly. 4 fps until you're back.
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        if idle > 60 { return 0.25 }
+        if now - blendStart < 0.5 || now - reactionStart < 2.5 { return fast }
         switch mood {
         case .working, .done: return fast
         case .waiting: return 1.0 / 30
         case .idle: return activity == .meditate ? 1.0 / 12 : 1.0 / 24
         }
+    }
+
+    /// Reads what each running subagent is doing from its own transcript, and notices the ones
+    /// that just finished so their buddies can wave goodbye.
+    private func refreshAgents(_ now: Double, details d: SessionDetails?) {
+        let sid = focusSession?.id
+        let agents = d?.agents ?? []
+        if prevAgents.sid == sid {
+            let gone = prevAgents.ids.filter { id in !agents.contains { $0.id == id } }
+            leaving += gone.map { _ in now }
+        }
+        leaving.removeAll { now - $0 > 2 }
+        prevAgents = (sid, agents.map(\.id))
+        agentTasks = agents.map(\.task)
+        guard !agents.isEmpty, let sid else { agentActs = []; return }
+        let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
+        guard let path = (try? String(contentsOf: meta, encoding: .utf8))?.components(separatedBy: "\n").first,
+              path.hasSuffix(".jsonl") else { agentActs = agents.map { _ in .build }; return }
+        let dir = URL(fileURLWithPath: String(path.dropLast(6))).appendingPathComponent("subagents")
+        if agents.contains(where: { agentFiles[$0.id] == nil }) && now - agentFilesChecked > 2 {
+            agentFilesChecked = now
+            for f in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where f.hasSuffix(".meta.json") {
+                guard let data = try? Data(contentsOf: dir.appendingPathComponent(f)),
+                      let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tid = o["toolUseId"] as? String else { continue }
+                agentFiles[tid] = dir.appendingPathComponent(String(f.dropLast(10)) + ".jsonl")
+            }
+        }
+        agentActs = agents.map { a in
+            guard let url = agentFiles[a.id],
+                  let m = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else { return .think }
+            if let c = agentActCache[a.id], c.0 == m { return c.1 }
+            let act = Self.lastActivity(in: url)
+            agentActCache[a.id] = (m, act)
+            return act
+        }
+        if agentActCache.count > 100 { agentActCache.removeAll() }
+    }
+
+    /// The kind of the latest tool call in a subagent's transcript (the last 64 KB is enough).
+    static func lastActivity(in url: URL) -> Activity {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return .think }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        try? fh.seek(toOffset: size > 65536 ? size - 65536 : 0)
+        let data = fh.readDataToEndOfFile()
+        for line in data.split(separator: UInt8(ascii: "\n")).reversed() {
+            guard line.count > 20, let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  o["type"] as? String == "assistant",
+                  let content = (o["message"] as? [String: Any])?["content"] as? [[String: Any]] else { continue }
+            if let use = content.last(where: { $0["type"] as? String == "tool_use" }), let name = use["name"] as? String {
+                return activity(for: name) ?? .think
+            }
+            return .think                                  // its latest reply was text: thinking
+        }
+        return .think
     }
 
     static func projectName(sid: String) -> String {
@@ -262,6 +347,7 @@ final class StatusModel {
         }
         if now - reactionStart > 2.5 { reaction = .none }
         focusDetails = d
+        refreshAgents(now, details: d)
         let w = working.max(by: { $0.updated < $1.updated })
         if let w, mood == .working {
             workFor = wall - w.workStart
@@ -514,12 +600,19 @@ final class StatusModel {
         sc.gestureDir = gestureDir
         sc.others = others
         sc.stageUnits = stageUnits
+        sc.leaving = leaving.map { now - $0 }
         sc.hour = Calendar.current.component(.hour, from: Date())
         if let d = focusDetails {
             sc.planDone = d.planDone; sc.planTotal = d.planTotal
             sc.agents = d.runningAgents
+            sc.agentActs = agentActs
             sc.failStreak = d.failStreak; sc.testStreak = d.testStreak
-            sc.trail = d.trail.compactMap { item in Self.activity(for: item.tool).map { ($0, item.failed) } }
+            sc.trail = d.trail.compactMap { item in
+                Self.activity(for: item.tool).map { kind in
+                    let what = Self.describe(tool: item.tool, detail: item.detail) ?? Self.label(for: item.tool)
+                    return (kind, item.failed, what + (item.failed ? " · failed" : ""))
+                }
+            }
         }
         if look.byProject, let p = focusSession.map({ Self.projectName(sid: $0.id) }) { sc.look.color = Self.color(forProject: p) }
         if let f = blendFrom, now - blendStart < Self.blendTime {
@@ -529,9 +622,10 @@ final class StatusModel {
         if let p = preview { p.tweak?(&sc, now - p.start) }
         if sc.activity == .meditate { sc.subtitle = sc.night ? "Sleeping · waiting for your prompt" : "Meditating · waiting for your prompt" }
         if sc.mood == .waiting && sc.t >= 60 { sc.title = "Still need you" }
+        if now < toastUntil && approval == nil { sc.subtitle = toastText }
         if let pid = pinnedSid { sc.subtitle = "Following \(Self.projectName(sid: pid)) · " + sc.subtitle }
         if let a = approval {
-            sc.title = "Allow \(a.toolTitle)?"
+            sc.title = "Allow \(a.toolTitle)?" + (approvals.count > 1 ? " (\(approvalIndex + 1) of \(approvals.count))" : "")
             sc.subtitle = a.summary.isEmpty ? "Claude is asking for permission" : a.summary
         }
         sc.t *= sc.personality.speed            // Haiku zips, Opus takes its time
@@ -559,9 +653,9 @@ final class StatusModel {
                 if let d = focusDetails, d.lastToolName == s.tool, !d.lastToolDetail.isEmpty {
                     what = Self.describe(tool: s.tool, detail: d.lastToolDetail) ?? what
                 }
-                sub = what
+                sub = "\(Self.duration(now - s.workStart)) · \(what)"
                 if let d = focusDetails, d.planTotal > 1 { sub += " · step \(min(d.planDone + 1, d.planTotal))/\(d.planTotal)" }
-                sub += " · \(Self.duration(now - s.workStart))"
+                // (the time comes first, so a long subtitle never cuts it off)
                 if w.count > 1 { sub += " · \(w.count) sessions" }
             } else {
                 sub = "\(Self.previewLabel(activity)) · \(Self.duration(t))"
@@ -727,6 +821,18 @@ final class MascotView: NSView {
 
     static let fullWidth: CGFloat = 660
     override var isFlipped: Bool { true }
+
+    // VoiceOver: read out what the bar shows.
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+    override func accessibilityLabel() -> String? {
+        let sc = model.scene()
+        let title = sc.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        var parts = ["Claude: \(title)", sc.subtitle]
+        if model.approval != nil { parts.append("Tap Deny, or touch and hold Allow") }
+        if !model.otherSessions.isEmpty { parts.append("\(model.otherSessions.count) other session\(model.otherSessions.count == 1 ? "" : "s")") }
+        return parts.joined(separator: ". ")
+    }
     override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : barWidth, height: 30) }
 
     @objc private func tapped(_ g: NSClickGestureRecognizer) {
@@ -820,6 +926,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Only one copy may own the Touch Bar (the login item and `open` could both start one).
+        // A copy that is just shutting down (a restart) gets two seconds to finish first.
+        let me = NSRunningApplication.current.processIdentifier
+        func another() -> Bool {
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.touchbarclaude.app")
+                .contains { $0.processIdentifier != me && !$0.isTerminated }
+        }
+        var waited = 0.0
+        while another() && waited < 2 { Thread.sleep(forTimeInterval: 0.1); waited += 0.1 }
+        if another() {
+            NSApp.terminate(nil)
+            return
+        }
         let titleFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
         Renderer.workingTitleWidth = SpinnerVerbs.all
             .map { NSAttributedString(string: $0 + "...", attributes: [.font: titleFont]).size().width }
@@ -845,6 +964,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
                           outfit: Outfit(rawValue: UserDefaults.standard.string(forKey: "outfit") ?? "") ?? .auto,
                           byProject: UserDefaults.standard.bool(forKey: "colorByProject"))
         Renderer.crisp = UserDefaults.standard.object(forKey: "crisp") as? Bool ?? true
+        // Lets scripts (and tests) open Settings: post com.touchbarclaude.openSettings.
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.touchbarclaude.openSettings"), object: nil, queue: .main) { [weak self] _ in
+            self?.openSettings()
+        }
+        // For checking the Settings window without screen recording: draws it into a PNG at the
+        // path given as the notification's object.
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.touchbarclaude.saveSettingsImage"), object: nil, queue: .main) { [weak self] n in
+            guard let path = n.object as? String, path.hasSuffix(".png") else { return }
+            self?.settingsWindow.saveImage(to: URL(fileURLWithPath: path))
+        }
 
         bar = NSTouchBar()
         bar.delegate = self

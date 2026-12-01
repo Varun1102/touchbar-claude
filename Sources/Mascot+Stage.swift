@@ -200,36 +200,56 @@ extension Renderer {
         }
     }
 
-    /// One mini Claude per running subagent, lined up at the far end of the stage.
-    /// One mini Claude per running subagent, lined up at the far end of the stage. Up to 8 fit;
-    /// beyond that a "+N" shows how many more are working.
+    static let buddyScale: CGFloat = 0.42
+
+    /// Where buddy `i` of `n` stands, in mascot units (its left edge).
+    static func buddyX(_ i: Int, of n: Int, stageUnits: CGFloat) -> CGFloat {
+        let gap = min(58, (stageUnits - 300) / CGFloat(max(1, min(8, n))))
+        return stageUnits - 64 - CGFloat(i) * gap
+    }
+
+    /// One mini Claude per running subagent, lined up at the far end of the stage, each acting
+    /// out its own subagent's latest tool. Up to 8 fit; beyond that a "+N" shows how many more.
+    /// A subagent that finishes waves goodbye and walks off.
     static func drawBuddies(_ c: CGContext, _ sc: Scene) {
         let total = max(sc.agents, sc.activity == .agent ? 1 : 0)
         let n = min(8, total)
-        guard n > 0 else { return }
-        let room = sc.stageUnits - 300                         // from past the mascot's props to the end
-        let gap = min(58, room / CGFloat(n))
         for i in 0..<n {
-            let s = CGFloat(0.42 * backOut(seg(sc.at - Double(i) * 0.12, 0, 0.4)))
+            let s = CGFloat(Double(buddyScale) * backOut(seg(sc.at - Double(i) * 0.12, 0, 0.4)))
             guard s > 0.01 else { continue }
+            var bs = Scene(mood: .working, t: sc.t + Double(i) * 0.23, title: "", subtitle: "")
+            bs.activity = i < sc.agentActs.count ? sc.agentActs[i] : .build
+            bs.at = sc.t + 10 + Double(i) * 0.31             // past the props' fade-in
             c.saveGState()
-            c.translateBy(x: sc.stageUnits - 64 - CGFloat(i) * gap, y: G.ground * (1 - s))
+            c.translateBy(x: buddyX(i, of: total, stageUnits: sc.stageUnits), y: G.ground * (1 - s))
             c.scaleBy(x: s, y: s)
-            drawMascot(c, workingPose(sc.t + Double(i) * 0.23), prop: drawHammer)
+            drawActivity(c, bs, activityPose(bs), compact: true)
             c.restoreGState()
         }
-        if total > n {                                         // "+3" in small pixel digits
-            let label = "+\(total - n)"
-            var x = sc.stageUnits - 64 - CGFloat(n - 1) * gap - 26
-            c.setFillColor(C.paper)
-            for ch in label {
-                for (r, row) in (Self.digits[ch] ?? []).enumerated() {
-                    for (col, px) in row.enumerated() where px == "#" {
-                        c.fill(CGRect(x: x + CGFloat(col) * 2.5, y: G.ground - 22 + CGFloat(r) * 2.5, width: 2.5, height: 2.5))
-                    }
+        for (j, age) in sc.leaving.enumerated() {               // goodbye: wave, then walk off
+            let k = CGFloat(seg(age, 0.6, 2))
+            var p = wavePose(0.6 + age)
+            p.eyes = .happy
+            p.gx = 260 * k * k
+            c.saveGState()
+            c.setAlpha(1 - k)
+            c.translateBy(x: buddyX(n + j, of: n + j + 1, stageUnits: sc.stageUnits), y: G.ground * (1 - buddyScale))
+            c.scaleBy(x: buddyScale, y: buddyScale)
+            drawMascot(c, p)
+            c.restoreGState()
+        }
+        guard total > n else { return }
+        let gap = min(58, (sc.stageUnits - 300) / CGFloat(n))
+        let label = "+\(total - n)"                            // "+3" in small pixel digits
+        var x = sc.stageUnits - 64 - CGFloat(n - 1) * gap - 26
+        c.setFillColor(C.paper)
+        for ch in label {
+            for (r, row) in (digits[ch] ?? []).enumerated() {
+                for (col, px) in row.enumerated() where px == "#" {
+                    c.fill(CGRect(x: x + CGFloat(col) * 2.5, y: G.ground - 22 + CGFloat(r) * 2.5, width: 2.5, height: 2.5))
                 }
-                x += 10
             }
+            x += 10
         }
     }
 

@@ -98,7 +98,9 @@ It reads the model from your session and dresses up to match:
 | Double tap | Does a flip |
 | Tap four times quickly | Gets dizzy, with stars circling its head |
 | Swipe left or right on the mascot | Runs that way and back |
-| Swipe left or right on the status text | Follows the next session (the status line says "Following …"); keep swiping to go back to following whichever needs you |
+| Swipe left or right on the status text | Follows the next session (the status line says "Following …"); keep swiping to go back to following whichever needs you. While several permission prompts wait, it flips between them instead |
+| Tap a mini Claude | Shows which subagent it is, like "Subagent 2 of 3: Write docs" |
+| Tap an icon in the activity trail | Shows what that tool call was, like "Editing FullBar.swift" or "Running `npm test` · failed" |
 | Hold | Shows the session details |
 
 ### More than one session
@@ -111,7 +113,7 @@ With **Use the whole Touch Bar** on (Settings…, on by default), Touchbar Claud
 
 | Stage | Status | Activity trail | Live gauges | Session chips | Buttons |
 |---|---|---|---|---|---|
-| The mascot with room to move: it walks a path of flags, one per plan step, and one mini Claude appears per running subagent, background ones included (up to 8, then a "+N"). A ground line, plus a sun or moon by time of day | What Claude is doing, on which file or command, the plan step and the time | An icon for each of the latest tool calls, failures in red | Model, a context gauge against the model's real window (1M for Opus and Fable), and plan usage (in Terminal) | One chip per other session, with its subagent count: tap to jump to it | **Open** the session, show **Details**, **Hide** the bar to get the Control Strip back |
+| The mascot with room to move: it walks a path of flags, one per plan step, and one mini Claude appears per running subagent, background ones included (up to 8, then a "+N"). Each acts out what its own subagent is doing (reading, editing, typing…) and waves goodbye when it finishes. A ground line, plus a sun or moon by time of day | What Claude is doing, on which file or command, the plan step and the time | An icon for each of the latest tool calls, failures in red | Model, a context gauge against the model's real window (1M for Opus and Fable), and plan usage (in Terminal) | One chip per other session, with its subagent count: tap to jump to it | **Open** the session, show **Details**, **Hide** the bar to get the Control Strip back |
 
 Tapping the Touch Bar icon in the Control Strip brings it back after you hide it. Turn the setting off to keep macOS's Control Strip (brightness, volume) visible all the time.
 
@@ -125,6 +127,7 @@ When this is switched on (**Settings… → Answer permission prompts on the Tou
 - **Allow:** touch and hold, so a stray touch can't approve anything.
 - **Always:** touch and hold to allow and add Claude Code's suggested allow rule for it, so it won't ask again. It only appears when Claude Code suggests one, and only passes on "allow" rules and "allow this folder" (never permission-mode changes).
 - If you don't answer on the Touch Bar within 20 seconds, Claude Code asks you as usual.
+- Several prompts at once (from different sessions) show as "Allow Bash? (1 of 2)"; swipe on the text to flip between them.
 
 Claude Code's own prompt still appears at the same time, so you can answer in either place. If you answer in Claude Code, the Touch Bar buttons go away.
 
@@ -138,7 +141,7 @@ Menu bar icon → **Settings…** (⌘,) has every option in one window:
 - **Colour by project:** each project gets its own colour, so you can tell sessions apart.
 - **Outfit:** match the model (default), party hat, glasses, scarf, headphones, or nothing.
 - **Crisp pixels:** sharp pixel edges (on by default).
-- **Smooth motion (60 fps):** on by default. The bar only redraws what moves, and slows down when nothing much is happening (24 fps idle, 12 fps while meditating). While Claude works it uses roughly 13% CPU on an Intel MacBook Pro. Turn it off to cap it at 30 fps and save more battery.
+- **Smooth motion (60 fps):** on by default. The bar only redraws what moves, and slows down when nothing much is happening (24 fps idle, 12 fps while meditating, and 4 fps once you've been away from the keyboard and trackpad for a minute, when macOS dims the Touch Bar anyway). While Claude works it uses roughly 13% CPU on an Intel MacBook Pro. Turn it off to cap it at 30 fps and save more battery.
 - **Play sounds:** a chime when Claude is done and an alert when it needs you (off by default).
 
 <br>
@@ -245,6 +248,12 @@ The mascot is drawn in code from rectangles, frame by frame. The original animat
 - `Sources/Settings.swift`: the Settings window.
 
 Which tool gets which animation is decided by `activity(for:)` in `Sources/main.swift`, and timings like `meditateAfter` and `minActivityHold` are next to it.
+
+To check that the transcript reading still works (for example after a Claude Code update), run the tests:
+
+```bash
+./tools/test.sh
+```
 
 To check your changes without waiting for Claude, render every animation into one image:
 

@@ -158,6 +158,26 @@ extension MascotView {
     func handleTap(x: CGFloat) -> Bool {
         let l = barLayout()
         func hit(_ r: CGRect?) -> Bool { r.map { x >= $0.minX && x <= $0.maxX } ?? false }
+        // A buddy: say which subagent it is.
+        if l.full, model.approval == nil, model.mood == .working {
+            let s0 = bounds.height / 110, x0 = 8 + 22 * s0
+            let tasks = model.agentTasks
+            for i in 0..<min(8, tasks.count) {
+                let bx = x0 + Renderer.buddyX(i, of: tasks.count, stageUnits: l.stageUnits) * s0
+                if x >= bx - 4 && x <= bx + 110 * Renderer.buddyScale * s0 + 4 {
+                    model.toast("Subagent \(i + 1) of \(tasks.count): \(tasks[i])")
+                    return true
+                }
+            }
+        }
+        // A trail icon: say what that tool call was.
+        if let tr = l.trail, hit(tr) {
+            let items = model.scene().trail
+            let shown = Array(items.suffix(Int(tr.width / Self.trailSlot)))
+            let i = Int((x - (tr.maxX - Self.trailSlot * CGFloat(shown.count))) / Self.trailSlot)
+            if i >= 0 && i < shown.count { model.toast(shown[i].2) }
+            return true
+        }
         if hit(l.deny) { model.answer(allow: false); return true }
         if hit(l.allow) || hit(l.always) { allowFlashUntil = CACurrentMediaTime() + 1.5; return true }
         if let chip = l.chips.first(where: { hit($0.rect) }) { model.activate(sid: chip.id); return true }
@@ -181,6 +201,7 @@ extension MascotView {
         let l = barLayout()
         let end = l.trail?.maxX ?? l.textEnd
         guard startX > l.stagePts, startX < end else { return false }
+        if model.approvals.count > 1 { model.nextApproval(dir); return true }    // flip between prompts
         model.follow(dir)
         return true
     }
@@ -206,11 +227,13 @@ extension MascotView {
         .think: ([".....", ".###.", ".###.", ".###.", "....."], 0x9A938A),
     ]
 
-    private func drawTrail(_ c: CGContext, _ r: CGRect, _ items: [(Activity, Bool)]) {
-        let slot: CGFloat = 13, px: CGFloat = 1.8
+    private static let trailSlot: CGFloat = 13
+
+    private func drawTrail(_ c: CGContext, _ r: CGRect, _ items: [(Activity, Bool, String)]) {
+        let slot = Self.trailSlot, px: CGFloat = 1.8
         let shown = items.suffix(Int(r.width / slot))
         var x = r.maxX - slot * CGFloat(shown.count)
-        for (i, (kind, failed)) in shown.enumerated() {
+        for (i, (kind, failed, _)) in shown.enumerated() {
             let (rows, hex) = Self.trailGlyphs[kind] ?? Self.trailGlyphs[.think]!
             let newest = i == shown.count - 1
             let alpha: CGFloat = newest ? 1 : 0.35 + 0.65 * CGFloat(i) / CGFloat(max(1, shown.count - 1))

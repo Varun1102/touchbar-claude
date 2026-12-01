@@ -43,6 +43,30 @@ final class SettingsWindow: NSObject {
         window?.makeKeyAndOrderFront(nil)
     }
 
+    /// Draws the window's contents into a PNG (used to check the layout).
+    func saveImage(to url: URL) {
+        if window == nil { show() }
+        // Renders the window's layer tree, which includes the controls and their text.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let view = self?.window?.contentView else { return }
+            view.wantsLayer = true
+            view.layoutSubtreeIfNeeded()
+            view.displayIfNeeded()
+            guard let layer = view.layer else { return }
+            let scale: CGFloat = 2, size = view.bounds.size
+            guard let ctx = CGContext(data: nil, width: Int(size.width * scale), height: Int(size.height * scale), bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            ctx.setFillColor(NSColor.windowBackgroundColor.cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: size.width * scale, height: size.height * scale))
+            ctx.scaleBy(x: scale, y: scale)
+            if view.isFlipped { ctx.translateBy(x: 0, y: size.height); ctx.scaleBy(x: 1, y: -1) }
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            layer.render(in: ctx)
+            if let img = ctx.makeImage() { try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: url) }
+        }
+    }
+
     private func build() -> NSWindow {
         let a = app
         let stack = NSStackView()
@@ -85,7 +109,8 @@ final class SettingsWindow: NSObject {
         row("Outfit", Choice(Outfit.allCases.map(\.title), selected: Outfit.allCases.firstIndex(of: a.model.look.outfit) ?? 0) {
             a.setOutfit(Outfit.allCases[$0])
         })
-        stack.addArrangedSubview(Check("Colour by project (each project gets its own colour)", on: a.model.look.byProject) { a.setByProject($0) })
+        stack.addArrangedSubview(Check("Colour by project", on: a.model.look.byProject) { a.setByProject($0) })
+        note("Each project gets its own colour, so you can tell sessions apart.")
         stack.addArrangedSubview(Check("Crisp pixels", on: Renderer.crisp) { a.setCrisp($0) })
 
         header("Motion and sound")
